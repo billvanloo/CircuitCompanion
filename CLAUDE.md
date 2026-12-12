@@ -294,7 +294,7 @@ Consequences worth knowing:
 | Part | Spec |
 |---|---|
 | Computer | Raspberry Pi **3B, 3B+, 3A+ or 4B**. Needs only a DSI port, one USB-A port and the 40-pin header. Bill owns a 4B. |
-| OS | Raspberry Pi OS **64-bit** (Lite + a minimal display stack). pygame-ce publishes 64-bit ARM wheels; on 32-bit it may build from source, which is the font-module failure again. |
+| OS | Raspberry Pi OS **64-bit with desktop** (chosen over Lite 2026-12-11, so the Pi is easy to work on later). pygame-ce publishes 64-bit ARM wheels; on 32-bit it may build from source, which is the font-module failure again. The app autostarts inside the desktop session, not as a system service. |
 | Display | Hosyond 7″ DSI, 800×480, capacitive, 2.2 W. Video and touch over the DSI ribbon; 5 V from the Pi's header (2-pin lead to pins 4/6, or the board's contacts when the Pi is bolted to its standoffs — one, not both). Mounting holes match Pi 3 and Pi 4, which share a footprint. |
 | Power | Official Pi supply into the Pi's normal power input: 5.1 V 2.5 A micro-USB (Pi 3) or 5.1 V 3 A USB-C (Pi 4). The display is fed from that. Nothing is injected into the header. |
 | Circuit link | USB-A (Pi) → USB-B (Circuit). The Circuit keeps its own power supply. |
@@ -325,6 +325,7 @@ Consequences worth knowing:
    USB port to the Scarlett's MIDI port. Can be done on the Mac first, before any
    Pi work, and verified with the macOS prototype still on USB.
 3. **Deploy the display.** `--fullscreen`, pygame-ce, autostart on boot.
+   Steps are in `docs/pi-setup.md`, which has not yet been run on the Pi.
 4. **Enclosure.** An angled stand or box sitting behind the Circuit. Bill does
    woodworking and will lead this.
 
