@@ -12,11 +12,10 @@ build, which was whether pygame can draw with no desktop running. The costs are
 a slower boot, which matters less now that Live doesn't depend on the Pi, and
 more background load. That extra load only matters on a Pi 3 (step 9).
 
-**None of this has been run on the real Pi yet.** The commands follow standard
-Raspberry Pi OS practice, but three steps depend on things only the hardware can
-answer, and each one has a check:
+**Steps 1–3 have been run on the real Pi** (2026-12-11). The rest follows
+standard Raspberry Pi OS practice but hasn't been run yet. Two steps depend on
+things only the hardware can answer, and each one has a check:
 
-- whether the Hosyond panel is detected automatically (step 3),
 - whether the app's full-screen window covers the taskbar (step 7),
 - whether touch reaches the app as clicks (step 7).
 
@@ -56,8 +55,13 @@ In Imager:
 Filling in the customisation also skips the first-boot setup wizard, which
 would otherwise wait on the panel for someone to tap through it.
 
-Write the card, put it in the Pi, and power it up. The first boot resizes the
-filesystem and reboots once, so allow a few minutes.
+Write the card, put it in the Pi, and power it up.
+
+**Allow about five minutes before judging anything.** The first boot applies
+the Imager settings, resizes the filesystem and reboots once. During that time
+the panel shows the boot splash and then goes dark, and SSH may refuse
+connections. Both are normal. On the first build they looked like a dead panel
+and a missing SSH server, and both were fine once the first boot finished.
 
 ## 2. Connect and update
 
@@ -65,6 +69,17 @@ From the Mac:
 
 ```bash
 ssh circuit-pi.local
+```
+
+If you get `Connection refused`, the Pi is on the network and found by name,
+but SSH isn't accepting connections. First make sure the first boot has had
+its five minutes, then unplug and replug the power and try again. If it's
+still refused, SSH didn't get enabled in Imager. Power off, put the card in the
+Mac, where it mounts as `bootfs`, and create an empty `ssh` file. Raspberry Pi
+OS turns SSH on when it finds that file at boot, then deletes it:
+
+```bash
+touch /Volumes/bootfs/ssh && diskutil eject /Volumes/bootfs
 ```
 
 On the Pi:
@@ -75,12 +90,13 @@ sudo apt update && sudo apt full-upgrade -y && sudo reboot
 
 ## 3. Panel
 
-Check the panel first: if the desktop appears on it, it's already working and
-you can skip this step. Raspberry Pi OS sets `display_auto_detect=1`, and many
-800×480 DSI panels identify themselves as the original official 7″ display.
+Nothing to configure. The Hosyond panel is detected automatically by the
+stock `display_auto_detect=1` setting. On 2026-12-11 the panel ran the desktop
+with no panel line in `config.txt`.
 
-If the panel stays dark, check Hosyond's manual for the overlay it specifies.
-For panels that emulate the official display it's usually this one:
+If the panel is still dark after the first boot has finished and you've
+power-cycled once, check Hosyond's manual for the overlay it specifies. For
+panels that emulate the official display it's usually this one:
 
 ```bash
 echo 'dtoverlay=vc4-kms-dsi-7inch' | sudo tee -a /boot/firmware/config.txt && sudo reboot
@@ -90,7 +106,15 @@ If the panel ends up mounted upside down in the enclosure, rotate it in the
 desktop's Screen Configuration tool rather than in `config.txt`.
 
 Don't add `dtoverlay=dwc2` or any USB-gadget setup. That belonged to the bridge
-plan dropped on 2026-10-13. Now the Pi is only a USB host.
+plan dropped on 2026-10-13. Now the Pi is only a USB host. The stock
+`config.txt` already contains `dtoverlay=dwc2,dr_mode=host`, normally under a
+`[cm5]` section, so it applies only to the Compute Module 5. It's also host
+mode, not gadget mode. Leave it as it is. To see which section each line is
+in:
+
+```bash
+grep -nE '^\[|^dtoverlay' /boot/firmware/config.txt
+```
 
 ## 4. Desktop settings
 
