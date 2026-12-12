@@ -12,15 +12,12 @@ build, which was whether pygame can draw with no desktop running. The costs are
 a slower boot, which matters less now that Live doesn't depend on the Pi, and
 more background load. That extra load only matters on a Pi 3 (step 9).
 
-**Steps 1–3 and 6 have been run on the real Pi** (2026-12-11), along with the
-Active Desktop change in step 4. The rest follows standard Raspberry Pi OS
-practice but hasn't been run yet. Two steps depend on
-things only the hardware can answer, and each one has a check:
-
-- whether the app's full-screen window covers the taskbar (step 7),
-- whether touch reaches the app as clicks (step 7).
-
-Update this file with what actually happens on the hardware.
+**The whole guide has been run on the real Pi** (a Pi 3 with 1 GB,
+2026-12-11), apart from confirming the two raspi-config settings in step 4.
+On the Hosyond panel, the app's full-screen window covers the taskbar, and
+touch reaches the app as clicks, with no X11 fallback needed. If a future build
+behaves differently, update this file with what actually happens on the
+hardware.
 
 ## What you need
 
@@ -233,6 +230,9 @@ Check five things:
 - Tapping a library category chip filters the grid. That confirms touch is
   arriving as clicks.
 - The ring follows the knob without visible lag.
+
+All five held on the first build (2026-12-11), with the default Wayland
+setup.
 
 Stop the app with Ctrl-C in the SSH session, or Esc on an attached keyboard.
 
