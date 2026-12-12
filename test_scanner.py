@@ -79,16 +79,24 @@ class FakeCircuit:
         pass
 
 
-def run_scan(fake, start_slot, max_steps=400_000):
-    """Drive App + Scanner on a fake clock until the scan finishes."""
+def run_scan(fake, start_slot, max_steps=400_000, cancel_at=None):
+    """Drive App + Scanner on a fake clock until the scan finishes.
+
+    cancel_at: cancel (as Stop / Esc would) once the scanner reaches this slot;
+    0 cancels before the live sound has been captured.
+    """
     app = cd.App()
     app.inport = app.outport = fake
     app.current_slot = [start_slot, None]
     app.library.save = lambda: None      # keep the test off disk
+    app.library.scanned_at = [None, None]  # ignore whatever library.json was loaded
     app.start_scan()
 
     t, steps = time.monotonic(), 0
     while app.scanning and steps < max_steps:
+        if cancel_at is not None and app.scanner.slot >= cancel_at:
+            app.cancel_scan()
+            cancel_at = None
         t += 0.005
         steps += 1
         for m in fake.iter_pending():
@@ -134,11 +142,59 @@ def test_flaky_device():
     print("dropped replies       OK  (retried, then left slots 6,7 unknown)")
 
 
+def test_cancel_after_home():
+    fake = FakeCircuit(21)
+    app = run_scan(fake, 21, cancel_at=30)   # slot 22 already read when cancelled
+    sc = app.scanner
+    assert sc.phase == "cancelled", sc.phase
+    assert fake.slot == 21, f"left the synth on slot {fake.slot}, expected 21"
+    assert fake.live == list(LIB[21]), "the sound was not put back"
+    assert app.library.scanned_at[0] is None, "a cancelled scan should not count as a scan"
+    assert sc.note == "", f"unexpected warning: {sc.note}"
+    print("cancel, home read     OK  (back on slot 22)")
+
+
+def test_cancel_before_home():
+    fake = FakeCircuit(50)
+    app = run_scan(fake, 50, cancel_at=30)   # slot 51 not reached when cancelled
+    sc = app.scanner
+    assert sc.phase == "cancelled", sc.phase
+    assert fake.slot == 50, f"left the synth on slot {fake.slot}, expected 50"
+    assert fake.live == list(LIB[50]), "the sound was not put back"
+    assert sc.note == "", f"unexpected warning: {sc.note}"
+    print("cancel, home unread   OK  (back on slot 51)")
+
+
+def test_cancel_unsaved_edits():
+    fake = FakeCircuit(21, edited=True)
+    app = run_scan(fake, 21, cancel_at=30)
+    assert app.scanner.phase == "cancelled", app.scanner.phase
+    assert fake.slot == 21, f"left the synth on slot {fake.slot}"
+    assert fake.live[cp.MACRO_BASE] == 99, "the edited sound was not written back"
+    print("cancel, unsaved edits OK  (edited sound restored on slot 22)")
+
+
+def test_cancel_before_capture():
+    fake = FakeCircuit(21)
+    sent = []
+    send = fake.send
+    fake.send = lambda m: (sent.append(m.type), send(m))
+    app = run_scan(fake, 21, cancel_at=0)
+    assert app.scanner.finished, app.scanner.phase
+    assert "program_change" not in sent, "nothing had been loaded, so nothing should be sent"
+    assert fake.slot == 21
+    print("cancel before capture OK  (no patch changes sent)")
+
+
 if __name__ == "__main__":
     pygame.init()
     pygame.display.set_mode((cd.W, cd.H))
     test_clean()
     test_unsaved_edits()
     test_flaky_device()
+    test_cancel_after_home()
+    test_cancel_before_home()
+    test_cancel_unsaved_edits()
+    test_cancel_before_capture()
     pygame.quit()
     print("\nall scanner tests passed")

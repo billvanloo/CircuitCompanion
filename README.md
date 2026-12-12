@@ -44,7 +44,11 @@ ever moves.
 There is no "send me every patch name" message. The only documented way to read
 a stored patch is to load it and then request the current patch dump, so a scan
 **changes the sound on that synth while it runs**. That is why it is never
-automatic. Press `S`; it takes a few seconds.
+automatic. Press `S`, or on a touchscreen tap **Scan** at the bottom right of
+the library twice: the first tap only arms it (it turns amber for 3 s), so a
+stray tap does nothing. It takes a few seconds. **Stop** on the scan screen, or
+`Esc`, cancels it, and puts the synth back where it was, as a finished scan
+does.
 
 Stop playback before scanning. Patch changes are silent on their own, but very
 audible if the sequencer is running.

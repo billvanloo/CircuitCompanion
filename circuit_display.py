@@ -46,6 +46,7 @@ PC_DUMP_DELAY_S = 0.02    # wait for patch load after a program change (guide: 1
 
 SCAN_STEP_S = 0.035       # per-slot pacing during a library scan
 SCAN_TIMEOUT_S = 0.60     # give up on a slot, retry once, then move on
+SCAN_ARM_S = 3.0          # after a first tap on Scan, how long a second tap starts it
 LIBRARY_FILE = Path(__file__).with_name("library.json")
 
 # ---- Look ---------------------------------------------------------------------
@@ -140,6 +141,9 @@ class Scanner:
     there. If nothing matches — the sound had unsaved edits — the captured bytes
     are written straight back into the live sound instead, and the user is told
     the slot number shown on the Circuit may not agree.
+
+    Cancelling goes through the same restore with whatever has been read so far,
+    falling back to the slot the synth was on before the scan.
     """
 
     def __init__(self, app, loc):
@@ -151,6 +155,7 @@ class Scanner:
         self.next_at = 0.0
         self.awaiting = False
         self.retried = False
+        self.cancelled = False
         self.note = ""
         self.started = time.monotonic()
 
@@ -160,7 +165,7 @@ class Scanner:
 
     @property
     def finished(self):
-        return self.phase in ("done", "failed")
+        return self.phase in ("done", "failed", "cancelled")
 
     def send_pc(self, slot):
         import mido
@@ -250,13 +255,28 @@ class Scanner:
             time.sleep(DUMP_SPACING_S)
             self.app.outport.send(mido.Message(
                 "sysex", data=cp.replace_current_patch_bytes(self.loc, self.before)))
-            self.note = "sound restored, but the slot on the Circuit may not match"
-        self.app.library.scanned_at[self.loc] = time.time()
+            # A cancelled scan read only some slots, so no match proves nothing:
+            # going back to the known starting slot is as good as a match.
+            if not self.cancelled or home is None:
+                self.note = "sound restored, but the slot on the Circuit may not match"
         self.app.library.save()
-        self.phase = "done"
         self.app.request_dump(self.loc, PC_DUMP_DELAY_S)
+        if self.cancelled:
+            self.phase = "cancelled"
+            self.app.last_msg = (f"Scan stopped · Synth {self.loc + 1} put back"
+                                 + (f" · {self.note}" if self.note else ""))
+            return
+        self.app.library.scanned_at[self.loc] = time.time()
+        self.phase = "done"
         self.app.last_msg = (f"Scanned Synth {self.loc + 1} in {now - self.started:.0f} s"
                              + (f" · {self.note}" if self.note else ""))
+
+    def cancel(self):
+        if self.before is None:              # nothing loaded yet, so nothing to put back
+            self.fail("cancelled")
+            return
+        self.cancelled, self.awaiting = True, False
+        self.phase, self.next_at = "restore", 0.0
 
     def fail(self, why):
         self.phase, self.note = "failed", why
@@ -286,7 +306,9 @@ class App:
         self.overlay = False
         self.filter = None
         self.scanner = None
+        self.scan_armed_until = 0.0
         self.chip_rects = []
+        self.scan_rect = self.stop_rect = None
         self.last_switch = 0.0
         self.last_msg = "Waiting for first knob move"
         self.inport = self.outport = None
@@ -446,9 +468,23 @@ class App:
             return
         if force or now - self.last_switch >= TAB_DWELL_S:
             self.current, self.last_switch, self.filter = synth, now, None
+            self.scan_armed_until = 0.0
 
     def toggle_library(self):
         self.overlay, self.filter = not self.overlay, None
+        self.scan_armed_until = 0.0
+
+    def scan_tapped(self, now):
+        # Touch needs two taps: a stray one only arms it, and it disarms on its own.
+        if now < self.scan_armed_until:
+            self.scan_armed_until = 0.0
+            self.start_scan()
+        else:
+            self.scan_armed_until = now + SCAN_ARM_S
+
+    def cancel_scan(self):
+        if self.scanning:
+            self.scanner.cancel()
 
     def start_scan(self):
         if self.demo:
@@ -657,7 +693,7 @@ class Renderer:
                       TEXT if active else MUTED, r.right + 14, TABS_H // 2 + 1, "midleft")
         pygame.draw.line(S, LINE, (0, TABS_H - 1), (W, TABS_H - 1))
 
-    def footer(self, app, right_text):
+    def footer(self, app, right_text, right_x=W - 18):
         fy = H - FOOT_H
         pygame.draw.line(self.surf, LINE, (0, fy), (W, fy))
         ok = app.connected
@@ -666,7 +702,7 @@ class Renderer:
         r = self.text(self.f_foot, status, MUTED, 34, fy + FOOT_H // 2, "midleft")
         self.text(self.f_foot, app.last_msg, MUTED, r.right + 18, fy + FOOT_H // 2, "midleft")
         if right_text:
-            self.text(self.f_foot, right_text, MUTED, W - 18, fy + FOOT_H // 2, "midright")
+            self.text(self.f_foot, right_text, MUTED, right_x, fy + FOOT_H // 2, "midright")
 
     # ---- macro view -----------------------------------------------------------------------
 
@@ -784,13 +820,28 @@ class Renderer:
 
         when = lib.scanned_at[cur]
         if when is None:
-            right = "Never scanned — press S"
+            right = "Never scanned"
         else:
             d = max(0.0, time.time() - when)
             right = ("Scanned just now" if d < 90 else
                      f"Scanned {d / 3600:.0f} h ago" if d < 172800 else
                      f"Scanned {d / 86400:.0f} days ago")
-        self.footer(app, right)
+        btn = self.scan_button(app, now)
+        self.footer(app, right, btn.left - 12)
+
+    def scan_button(self, app, now):
+        armed = now < app.scan_armed_until
+        label = f"Tap again to scan Synth {app.current + 1}" if armed else "Scan"
+        w = self.size(self.f_chip, label)[0] + 18
+        fy = H - FOOT_H
+        r = pygame.Rect(W - 18 - w, fy + (FOOT_H - 19) // 2, w, 19)
+        self.rounded(r, AMBER if armed else PANEL, 10)
+        if not armed:
+            self.rounded(r, LINE, 10, 1)
+        self.text(self.f_chip, label, BG if armed else MUTED, r.centerx, r.centery, "center")
+        # Touch area: the button plus the gap above the footer and the corner to its right.
+        app.scan_rect = pygame.Rect(r.left - 10, fy - 4, W - r.left + 10, FOOT_H + 4)
+        return r
 
     def scan_overlay(self, app):
         sc = app.scanner
@@ -807,7 +858,12 @@ class Renderer:
         self.text(self.f_foot, f"slot {min(sc.slot + 1, 64)} of 64", MUTED, W // 2, cy + 22, "center")
         self.text(self.f_foot, "Each patch loads in turn — the synth goes back where it was afterwards.",
                   MUTED, W // 2, cy + 46, "center")
-        self.text(self.f_foot, "Esc to stop", GHOST, W // 2, cy + 68, "center")
+        stop = pygame.Rect(0, 0, self.size(self.f_chip, "Stop")[0] + 36, 24)
+        stop.center = (W // 2, cy + 82)
+        self.rounded(stop, PANEL, 12)
+        self.rounded(stop, LINE, 12, 1)
+        self.text(self.f_chip, "Stop", MUTED, stop.centerx, stop.centery, "center")
+        app.stop_rect = stop.inflate(60, 24)
 
     def lib_button(self, app):
         label = "Done" if app.overlay else "Library"
@@ -820,6 +876,7 @@ class Renderer:
     # ---- entry point ---------------------------------------------------------------------------
 
     def draw(self, app, now):
+        app.scan_rect = app.stop_rect = None
         self.surf.fill(BG)
         self.tabs(app)
         self.lib_button(app)
@@ -878,7 +935,7 @@ def main():
                 k, shift = ev.key, ev.mod & pygame.KMOD_SHIFT
                 if k == pygame.K_ESCAPE:
                     if app.scanning:
-                        app.scanner.fail("cancelled")
+                        app.cancel_scan()
                     elif app.overlay:
                         app.overlay = False
                     else:
@@ -912,9 +969,14 @@ def main():
                 mx, my = ev.pos
                 if my < TABS_H:
                     app.switch_to(0 if mx < W // 2 else 1, now, force=True)
-                elif LIB_BTN_HIT.collidepoint(mx, my) and not app.scanning:
+                elif app.scanning:
+                    if app.stop_rect and app.stop_rect.collidepoint(mx, my):
+                        app.cancel_scan()
+                elif LIB_BTN_HIT.collidepoint(mx, my):
                     app.toggle_library()
-                elif app.overlay and not app.scanning:
+                elif app.scan_rect and app.scan_rect.collidepoint(mx, my):
+                    app.scan_tapped(now)
+                elif app.overlay:
                     for r, val in app.chip_rects:
                         if r.collidepoint(mx, my):
                             app.filter = val

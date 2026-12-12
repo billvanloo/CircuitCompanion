@@ -128,9 +128,10 @@ v1 ships without write features so that the read path could be got right first,
 and so that a bug could never alter Bill's patches. When bi-directional work
 begins, expect to revisit `App.handle()` (which currently ignores everything
 during a scan), the `Scanner`'s exclusive use of the output port, and the
-library overlay's click handling, which today only hits category chips and the
+library overlay's click handling, which today only hits category chips, the
 Library / Done button (`LIB_BTN_HIT`, whose touch area ends where the grid
-starts, so grid cells are free for tap-to-select).
+starts, so grid cells are free for tap-to-select), the Scan button in the
+footer and Stop on the scan screen.
 
 ## Settled decisions
 
@@ -189,12 +190,22 @@ and they are expected to survive into later phases.
   suspect, unconfirmed — reproducing it means deliberately wedging the
   instrument. **If dumps go silent, power-cycle the Circuit before debugging
   the host.**
+- **Cancelling a scan restores the synth** (fixed 2026-12-11). Until then
+  `Esc` only marked the scan failed and left the Circuit on whichever slot it
+  had reached. Now `Scanner.cancel()` runs the same `do_restore()` as a finished
+  scan, using the slots read so far and falling back to the slot the synth
+  started on. It ends in phase `cancelled`, doesn't set `scanned_at`, and keeps
+  the names it read. A cancel before the live sound is captured sends nothing,
+  since nothing has been loaded yet. `fail()` is still used for genuine
+  failures (no answer, disconnect), which can't restore.
 - Don't commit Novation's PDF or any purchased patch pack.
 
 ## Testing
 
 `python3 test_scanner.py` runs the scanner against a simulated Circuit and
-covers the clean path, the unsaved-edits path, and a device that drops replies.
+covers the clean path, the unsaved-edits path, a device that drops replies, and
+cancelling: after the starting slot was read, before it, with unsaved edits,
+and before the live sound was captured.
 It needs no hardware and no display (it forces SDL's dummy drivers).
 
 **Any change to `Scanner` should be tested here before being tested on the
@@ -234,6 +245,9 @@ Verified on 2026-09-01:
 
 Still open:
 
+- **Confirm cancel-restore on hardware.** Stop (or `Esc`) mid-scan should put
+  the synth back on its starting patch with its sound intact, including unsaved
+  edits. It passes four cases in `test_scanner.py` but hasn't been heard live.
 - **Check mod-matrix routes against real patches.** Now seen on real patches and
   resolving correctly — `direct → osc1&2 pitch` with a muted `MM2` suffix, and
   four-destination macros falling back to one line each. The truncation concern
@@ -280,9 +294,14 @@ same actions rather than duplicating logic. The first touch control exists: a
 chip-sized Library / Done button in the top-right gap beside the top row of
 cards. It calls `App.toggle_library()`, the same action as `L`, and sits in the
 same place in both views so it opens and closes under the same finger. Added
-2026-12-11 because the Pi has no keyboard. Scan (`S`), re-read (`R`) and
-cancel-scan (`Esc`) still need a keyboard. A scan button needs more care than
-a view toggle, since a stray tap would load 64 patches mid-jam. An encoder was floated for scrolling
+2026-12-11 because the Pi has no keyboard. Scanning has touch controls too:
+**Scan** in the library footer's bottom-right corner needs two taps
+(`App.scan_tapped()`). The first arms it for `SCAN_ARM_S` (3 s), showing an
+amber "Tap again to scan Synth N", and switching synth or closing the library
+disarms it. Bill chose this over press-and-hold or a confirmation panel. A
+stray tap would load 64 patches mid-jam, so a single tap must never scan.
+**Stop** on the scan screen is one tap (`App.cancel_scan()`, shared with `Esc`).
+Re-read (`R`) is still keyboard-only. An encoder was floated for scrolling
 a patch browser if one ever needs scrolling.
 
 ### Hardware
