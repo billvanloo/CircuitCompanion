@@ -398,8 +398,8 @@ Consequences worth knowing:
 3. **Deploy the display.** `--fullscreen`, pygame-ce, autostart on boot.
    Steps are in `docs/pi-setup.md`. **Done 2026-12-11** on a Pi 3: the
    display autostarts full screen over the taskbar and reads the Circuit, and
-   touch works under the default Wayland desktop. Unconfirmed: the step 4
-   raspi-config settings (desktop autologin, screen blanking off).
+   touch works under the default Wayland desktop. Desktop autologin and
+   screen blanking off are both confirmed.
 4. **Enclosure.** An angled stand or box sitting behind the Circuit. Bill does
    woodworking and will lead this.
 

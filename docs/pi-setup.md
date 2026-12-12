@@ -13,8 +13,7 @@ a slower boot, which matters less now that Live doesn't depend on the Pi, and
 more background load. That extra load only matters on a Pi 3 (step 9).
 
 **The whole guide has been run on the real Pi** (a Pi 3 with 1 GB,
-2026-12-11), apart from confirming the two raspi-config settings in step 4.
-On the Hosyond panel, the app's full-screen window covers the taskbar, and
+2026-12-11). On the Hosyond panel, the app's full-screen window covers the taskbar, and
 touch reaches the app as clicks, with no X11 fallback needed. If a future build
 behaves differently, update this file with what actually happens on the
 hardware.
@@ -132,7 +131,11 @@ Change two settings:
 Optionally, also set **Interface Options → VNC → Yes**. That lets you reach the
 desktop from the Mac with a VNC viewer, with no keyboard attached to the Pi.
 
-Reboot when raspi-config offers to.
+Reboot when raspi-config offers to. Both settings were confirmed on the first
+build (2026-12-11). raspi-config doesn't show the current blanking state
+before you choose, so answer No regardless. To prove blanking is off, leave the
+Pi untouched for ten minutes and check the panel is still lit. Knob moves don't
+count, because they don't wake the desktop.
 
 If the desktop warns that drawing the desktop is using a large amount of
 memory, open Control Centre on the Pi and turn off **Active Desktop**. That
