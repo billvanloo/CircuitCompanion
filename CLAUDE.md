@@ -294,7 +294,7 @@ Consequences worth knowing:
 | Part | Spec |
 |---|---|
 | Computer | Raspberry Pi **3B, 3B+, 3A+ or 4B**. Needs only a DSI port, one USB-A port and the 40-pin header. Bill owns a 4B. |
-| OS | Raspberry Pi OS **64-bit with desktop** (chosen over Lite 2026-12-11, so the Pi is easy to work on later). pygame-ce publishes 64-bit ARM wheels; on 32-bit it may build from source, which is the font-module failure again. The app autostarts inside the desktop session, not as a system service. |
+| OS | Raspberry Pi OS **64-bit with desktop** (chosen over Lite 2026-12-11, so the Pi is easy to work on later). pygame-ce publishes 64-bit ARM wheels; on 32-bit it may build from source, which is the font-module failure again. Verified 2026-12-11: pygame-ce 2.5.8 (SDL 2.32.10) installs as a prebuilt wheel on the Pi's Python 3.13.5, font module included. The app autostarts inside the desktop session, not as a system service. |
 | Display | Hosyond 7″ DSI, 800×480, capacitive, 2.2 W. Video and touch over the DSI ribbon; 5 V from the Pi's header (2-pin lead to pins 4/6, or the board's contacts when the Pi is bolted to its standoffs — one, not both). Mounting holes match Pi 3 and Pi 4, which share a footprint. **Detected automatically** by the stock `display_auto_detect=1`; no panel line in `config.txt` (verified 2026-12-11). The first boot shows the splash then goes dark through its resize-and-reboot, which looks like a panel fault but isn't. |
 | Power | Official Pi supply into the Pi's normal power input: 5.1 V 2.5 A micro-USB (Pi 3) or 5.1 V 3 A USB-C (Pi 4). The display is fed from that. Nothing is injected into the header. |
 | Circuit link | USB-A (Pi) → USB-B (Circuit). The Circuit keeps its own power supply. |
@@ -325,8 +325,9 @@ Consequences worth knowing:
    USB port to the Scarlett's MIDI port. Can be done on the Mac first, before any
    Pi work, and verified with the macOS prototype still on USB.
 3. **Deploy the display.** `--fullscreen`, pygame-ce, autostart on boot.
-   Steps are in `docs/pi-setup.md`. Steps 1–3 (flash, SSH, panel) were run on
-   the Pi on 2026-12-11; the rest hasn't been run yet.
+   Steps are in `docs/pi-setup.md`. Steps 1–3 and 6 (flash, SSH, panel,
+   Python environment and headless checks) were run on the Pi on 2026-12-11;
+   the first real run with the Circuit and autostart haven't been yet.
 4. **Enclosure.** An angled stand or box sitting behind the Circuit. Bill does
    woodworking and will lead this.
 

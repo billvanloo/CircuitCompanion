@@ -12,8 +12,9 @@ build, which was whether pygame can draw with no desktop running. The costs are
 a slower boot, which matters less now that Live doesn't depend on the Pi, and
 more background load. That extra load only matters on a Pi 3 (step 9).
 
-**Steps 1–3 have been run on the real Pi** (2026-12-11). The rest follows
-standard Raspberry Pi OS practice but hasn't been run yet. Two steps depend on
+**Steps 1–3 and 6 have been run on the real Pi** (2026-12-11), along with the
+Active Desktop change in step 4. The rest follows standard Raspberry Pi OS
+practice but hasn't been run yet. Two steps depend on
 things only the hardware can answer, and each one has a check:
 
 - whether the app's full-screen window covers the taskbar (step 7),
@@ -136,6 +137,12 @@ desktop from the Mac with a VNC viewer, with no keyboard attached to the Pi.
 
 Reboot when raspi-config offers to.
 
+If the desktop warns that drawing the desktop is using a large amount of
+memory, open Control Centre on the Pi and turn off **Active Desktop**. That
+warning appeared on the first build (2026-12-11), and turning off Active
+Desktop was the fix used. The display app runs full screen over the desktop, so it
+doesn't need the desktop itself to be drawn.
+
 ## 5. System packages
 
 ```bash
@@ -180,6 +187,17 @@ Confirm the font module is present, since that's the failure seen on the Mac:
 ```bash
 ~/circuit-env/bin/python -c "import pygame.font; pygame.font.init(); print('font ok')"
 ```
+
+To check the screenshot itself, copy it to the Mac. It should look like
+`--demo` does there:
+
+```bash
+scp circuit-pi.local:/tmp/demo.png ~/Desktop/
+```
+
+All three checks passed on 2026-12-11. pip installed pygame-ce 2.5.8 (SDL
+2.32.10) for Python 3.13.5 as a prebuilt package, font module included, with
+nothing compiled from source.
 
 ## 7. First real run
 
