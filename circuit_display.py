@@ -72,6 +72,9 @@ CHIPS_H = 27
 GRID_X, GRID_PAD_Y = 18, 6
 CELL_W, CELL_H, CELL_GAP = 92, 40, 4
 PAGE_GAP = 9
+# Library / Done button: drawn chip-sized in the top-right corner, but its touch
+# area fills the strip between the tabs and the library grid, clear of the cards.
+LIB_BTN_HIT = pygame.Rect(700, TABS_H, W - 700, CHIPS_H + GRID_PAD_Y)
 
 
 # ==============================================================================
@@ -444,6 +447,9 @@ class App:
         if force or now - self.last_switch >= TAB_DWELL_S:
             self.current, self.last_switch, self.filter = synth, now, None
 
+    def toggle_library(self):
+        self.overlay, self.filter = not self.overlay, None
+
     def start_scan(self):
         if self.demo:
             self.last_msg = "Demo mode: nothing to scan"
@@ -731,6 +737,8 @@ class Renderer:
         chips = [("All 64", None)] + [(cp.category_name(c), c) for c in lib.categories(cur)]
         for label, val in chips:
             w = self.size(self.f_chip, label)[0] + 18
+            if cx + w > LIB_BTN_HIT.left:
+                break
             r = pygame.Rect(cx, cy, w, 19)
             on = (app.filter == val)
             self.rounded(r, acc if on else PANEL, 10)
@@ -739,8 +747,6 @@ class Renderer:
             self.text(self.f_chip, label, BG if on else MUTED, r.centerx, r.centery, "center")
             app.chip_rects.append((r, val))
             cx += w + 5
-            if cx > W - 70:
-                break
 
         top = TABS_H + CHIPS_H + GRID_PAD_Y
         for idx in range(64):
@@ -803,11 +809,20 @@ class Renderer:
                   MUTED, W // 2, cy + 46, "center")
         self.text(self.f_foot, "Esc to stop", GHOST, W // 2, cy + 68, "center")
 
+    def lib_button(self, app):
+        label = "Done" if app.overlay else "Library"
+        w = self.size(self.f_chip, label)[0] + 18
+        r = pygame.Rect(W - 18 - w, TABS_H + 4, w, 19)
+        self.rounded(r, PANEL, 10)
+        self.rounded(r, LINE, 10, 1)
+        self.text(self.f_chip, label, MUTED, r.centerx, r.centery, "center")
+
     # ---- entry point ---------------------------------------------------------------------------
 
     def draw(self, app, now):
         self.surf.fill(BG)
         self.tabs(app)
+        self.lib_button(app)
         if app.overlay:
             self.library(app, now)
         else:
@@ -879,7 +894,7 @@ def main():
                     v = max(0, min(127, app.synths[1].values[i] + (-4 if shift else 4)))
                     app.knob_moved(1, i, v, now)
                 elif k == pygame.K_l:
-                    app.overlay, app.filter = not app.overlay, None
+                    app.toggle_library()
                 elif k == pygame.K_s:
                     app.overlay = True
                     app.start_scan()
@@ -897,6 +912,8 @@ def main():
                 mx, my = ev.pos
                 if my < TABS_H:
                     app.switch_to(0 if mx < W // 2 else 1, now, force=True)
+                elif LIB_BTN_HIT.collidepoint(mx, my) and not app.scanning:
+                    app.toggle_library()
                 elif app.overlay and not app.scanning:
                     for r, val in app.chip_rects:
                         if r.collidepoint(mx, my):

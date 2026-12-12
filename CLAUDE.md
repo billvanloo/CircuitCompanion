@@ -128,7 +128,9 @@ v1 ships without write features so that the read path could be got right first,
 and so that a bug could never alter Bill's patches. When bi-directional work
 begins, expect to revisit `App.handle()` (which currently ignores everything
 during a scan), the `Scanner`'s exclusive use of the output port, and the
-library overlay's click handling, which today only hits category chips.
+library overlay's click handling, which today only hits category chips and the
+Library / Done button (`LIB_BTN_HIT`, whose touch area ends where the grid
+starts, so grid cells are free for tap-to-select).
 
 ## Settled decisions
 
@@ -274,7 +276,13 @@ consequences; and `Scanner` currently assumes exclusive use of the output port.
 Cut from v1 deliberately. Bill wants touch **plus** a few physical buttons
 (reasonably: touch for browsing, buttons for things done mid-jam). Keyboard
 shortcuts are the current stand-in and the GPIO/touch handlers should call the
-same actions rather than duplicating logic. An encoder was floated for scrolling
+same actions rather than duplicating logic. The first touch control exists: a
+chip-sized Library / Done button in the top-right gap beside the top row of
+cards. It calls `App.toggle_library()`, the same action as `L`, and sits in the
+same place in both views so it opens and closes under the same finger. Added
+2026-12-11 because the Pi has no keyboard. Scan (`S`), re-read (`R`) and
+cancel-scan (`Esc`) still need a keyboard. A scan button needs more care than
+a view toggle, since a stray tap would load 64 patches mid-jam. An encoder was floated for scrolling
 a patch browser if one ever needs scrolling.
 
 ### Hardware

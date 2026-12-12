@@ -27,7 +27,9 @@ both install as `pygame` and can't coexist.
 
 Keys: `1`/`2` switch synth, `L` open/close the library, `S` scan this synth's
 library, `R` re-read both patches, `F` fullscreen, `Esc` close the library or quit.
-Click a tab to switch synth, or a category chip to filter.
+Click a tab to switch synth, or a category chip to filter. The small
+**Library** button at the top right opens the library, and **Done** in the same
+place closes it, so a touchscreen needs no keyboard for browsing.
 
 ## The library view
 
