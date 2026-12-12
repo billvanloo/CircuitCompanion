@@ -37,6 +37,7 @@ import circuit_patch as cp
 
 # ---- Behaviour knobs ----------------------------------------------------------
 
+FPS = 30                  # a Pi 3 can't hold 60 (see CLAUDE.md); also paces MIDI polling
 TAB_DWELL_S = 0.50        # min time between automatic tab switches
 LIVE_GLOW_S = 0.90        # how long a moved knob stays highlighted
 NRPN_REDUMP_S = 1.00      # throttle for re-reading a patch after Components edits
@@ -989,7 +990,7 @@ def main():
         if args.screenshot:
             pygame.image.save(screen, args.screenshot)
             break
-        clock.tick(60)
+        clock.tick(FPS)
 
     if not app.demo:
         app.disconnect()

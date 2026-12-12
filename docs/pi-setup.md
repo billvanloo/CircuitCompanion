@@ -301,17 +301,26 @@ itself on the hardware, it's worth committing.
 
 ## 9. Pi 3 only: check the load
 
-`Renderer.draw()` redraws the whole screen at 60 fps. That has never been
-measured on a Pi 3, and the desktop now adds background load on top. With the
-app running, run:
+`Renderer.draw()` redraws the whole screen every frame. At the original
+60 fps, a Pi 3 couldn't keep up: `python` ran at 75–100% of a core (measured
+2026-12-11). Rendering is now cached and the loop runs at 30 fps (`FPS`), but
+that hasn't been re-measured on the Pi yet. With the app running, run:
 
 ```bash
 top -b -n 1 | head -15
 ```
 
-Python using most of a core, or knob rings that lag your hand, means the frame
-rate should come down. That's a code change, so it's recorded in `CLAUDE.md`
-rather than handled here. On a Pi 4 this check is unlikely to show anything.
+Python still using most of a core, or knob rings that lag your hand, means
+more work is needed. That's a code change, and the options are recorded in
+`CLAUDE.md`. To check whether the Pi is slowing itself down for heat or low
+voltage:
+
+```bash
+vcgencmd measure_temp; vcgencmd get_throttled
+```
+
+`throttled=0x0` means it hasn't. On a Pi 4 this step is unlikely to show
+anything.
 
 ## Open decision: power-off safety
 

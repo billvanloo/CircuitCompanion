@@ -102,8 +102,8 @@ without pygame:
 - `test_scanner.py` — a fake Circuit that answers dump requests and honours
   Program Changes, used to exercise the scanner without hardware.
 
-Rendering is immediate-mode: `Renderer.draw()` redraws everything at 60 fps from
-`App` state. There is no widget tree and no dirty-rect logic; don't add one
+Rendering is immediate-mode: `Renderer.draw()` redraws everything at `FPS`
+(30, lowered from 60 for the Pi 3) from `App` state. There is no widget tree and no dirty-rect logic; don't add one
 without a reason. What it does have is caching, added for the Pi 3: rendered
 text, text measurements and layouts (`cached()`, flushed at
 `RENDER_CACHE_MAX` entries) and knob rings (`_rings`) are built once and
@@ -231,7 +231,9 @@ The scanner has now been run repeatedly against the real Circuit — five full
 the default `SCAN_STEP_S` (35 ms) and `PC_DUMP_DELAY_S` (20 ms) are known-good
 on v1.8 firmware and shouldn't be lowered without re-testing on hardware. Dump
 replies come back in about 5 ms, so there is real headroom over the guide's
-20 ms minimum. A scan of one synth takes 6–8 s.
+20 ms minimum. A scan of one synth took 6–8 s at the original 60 fps loop;
+with `FPS` at 30 expect about 8.5 s, because the scanner is ticked once per
+frame.
 
 Verified on 2026-09-01:
 
@@ -245,9 +247,11 @@ Verified on 2026-09-01:
 
 Still open:
 
-- **Confirm cancel-restore on hardware.** Stop (or `Esc`) mid-scan should put
-  the synth back on its starting patch with its sound intact, including unsaved
-  edits. It passes four cases in `test_scanner.py` but hasn't been heard live.
+- **Cancel-restore with unsaved edits, on hardware.** Touch scanning and Stop
+  were tried on the Pi with the real Circuit on 2026-12-11: a full scan worked,
+  and Stop mid-scan put the synth back. Still unheard live is a Stop while the
+  sound has unsaved tweaks, which should survive. It passes in
+  `test_scanner.py`.
 - **Check mod-matrix routes against real patches.** Now seen on real patches and
   resolving correctly — `direct → osc1&2 pitch` with a muted `MM2` suffix, and
   four-destination macros falling back to one line each. The truncation concern
@@ -352,15 +356,32 @@ Consequences worth knowing:
   ~25% of a core, probably because `pygame.init()` opened an audio stream the
   app never uses.
 
-  **Fixed in code, not yet re-measured on the Pi.** The renderer now caches
-  rendered text, text measurements and layouts, and each knob ring as a
-  surface, and `main()` starts only the display and font modules, so no audio
-  device is opened. On the Mac this made the macro frame about 5× faster and
-  the library about 2.5–3× faster, with pixel-identical output across eight
-  test frames. Scaled to the Pi 3 that suggests roughly 5 ms and 7 ms, which
-  is an estimate to confirm. If the Pi still runs hot, the next step is
-  skipping frames when nothing has changed, and after that lowering the cap
-  to 30 fps.
+  **Partly fixed.** The renderer now caches rendered text, text measurements
+  and layouts, and each knob ring as a surface, and `main()` starts only the
+  display and font modules, so no audio device is opened. On the Mac this made
+  the macro frame about 5× faster and the library about 2.5–3× faster, with
+  pixel-identical output across eight test frames. Measured on the Pi 3
+  (2026-12-11): `Renderer.draw()` now takes **6.5 ms** on the macro view and
+  **10.8 ms** on the library. PipeWire dropped out of `top` entirely, which
+  confirms the audio cause. With the library open, though, `python` still
+  measured 92% of a core: 10.8 ms of drawing plus putting each frame on screen
+  through the compositor nearly fills the 16.7 ms a 60 fps frame allows. The
+  macro view measured 75%, despite drawing in only 6.5 ms. Across the 86 s
+  between the two readings, `python` used 84 s of CPU, essentially a full core.
+  So about half of each frame's cost is outside `draw()`: presenting the frame
+  through the compositor, plus event and MIDI polling. That cost is the same in
+  both views, and further caching can't remove it; only doing fewer frames
+  does.
+
+  **Capped at 30 fps** (`FPS`, 2026-12-11; Bill's choice over redrawing only
+  on change). That should roughly halve the load, but it hasn't been
+  re-measured on the Pi yet. The Pi ran at 62.8 °C with `throttled=0x0` before
+  the cap, so heat was never the problem. If more is needed later, redrawing
+  only when something changes, with a once-a-second refresh as a safety net,
+  is the remaining big step. The main loop also paces MIDI polling and scanner
+  ticks, so 30 fps stretches a scan from ~6.4 s to ~8.5 s per synth in
+  simulation. Gaps between sysex sends only get longer (shortest 67 ms, was
+  50 ms), so the hardware-verified timing still holds.
 
 **Phases.**
 
