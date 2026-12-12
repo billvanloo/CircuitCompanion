@@ -303,8 +303,9 @@ itself on the hardware, it's worth committing.
 
 `Renderer.draw()` redraws the whole screen every frame. At the original
 60 fps, a Pi 3 couldn't keep up: `python` ran at 75–100% of a core (measured
-2026-12-11). Rendering is now cached and the loop runs at 30 fps (`FPS`), but
-that hasn't been re-measured on the Pi yet. With the app running, run:
+2026-12-11). Rendering is now cached and the loop runs at 30 fps (`FPS`),
+which brought the macro view down to about 40% of a core. With the app
+running, run:
 
 ```bash
 top -b -n 1 | head -15

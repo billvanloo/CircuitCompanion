@@ -374,11 +374,12 @@ Consequences worth knowing:
   does.
 
   **Capped at 30 fps** (`FPS`, 2026-12-11; Bill's choice over redrawing only
-  on change). That should roughly halve the load, but it hasn't been
-  re-measured on the Pi yet. The Pi ran at 62.8 °C with `throttled=0x0` before
-  the cap, so heat was never the problem. If more is needed later, redrawing
-  only when something changes, with a once-a-second refresh as a safety net,
-  is the remaining big step. The main loop also paces MIDI polling and scanner
+  on change). Measured on the Pi 3 after the cap: `python` at **38.5%** of a
+  core on the macro view, down from 75% (the library view wasn't re-measured).
+  Bill judged it smooth and asked for no further performance work. The Pi ran
+  at 62.8 °C with `throttled=0x0` even before the cap, so heat was never the
+  problem. If more is ever needed, redrawing only when something changes, with
+  a once-a-second refresh as a safety net, is the remaining big step. The main loop also paces MIDI polling and scanner
   ticks, so 30 fps stretches a scan from ~6.4 s to ~8.5 s per synth in
   simulation. Gaps between sysex sends only get longer (shortest 67 ms, was
   50 ms), so the hardware-verified timing still holds.
