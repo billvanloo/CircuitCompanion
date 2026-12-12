@@ -104,7 +104,13 @@ without pygame:
 
 Rendering is immediate-mode: `Renderer.draw()` redraws everything at 60 fps from
 `App` state. There is no widget tree and no dirty-rect logic; don't add one
-without a reason.
+without a reason. What it does have is caching, added for the Pi 3: rendered
+text, text measurements and layouts (`cached()`, flushed at
+`RENDER_CACHE_MAX` entries) and knob rings (`_rings`) are built once and
+reused. Every frame is still drawn in full from `App` state. The caches only
+store pieces that come out the same, so they can't show stale data. New
+drawing code should go through `text()`, `size()`, `ellipsize()` and `wrap()`
+rather than calling the font directly.
 
 The scanner is a **state machine ticked from the main loop**, not a blocking
 loop. Keep it that way — the progress bar has to animate and Esc has to cancel
@@ -293,7 +299,7 @@ Consequences worth knowing:
 
 | Part | Spec |
 |---|---|
-| Computer | Raspberry Pi **3B, 3B+, 3A+ or 4B**. Needs only a DSI port, one USB-A port and the 40-pin header. Bill owns a 4B. |
+| Computer | Raspberry Pi **3B, 3B+, 3A+ or 4B**. Needs only a DSI port, one USB-A port and the 40-pin header. Bill owns a 4B, but the build uses a **Pi 3 with 1 GB** (from 2026-12-11). 1 GB is tight for the desktop image: it warned about memory until Active Desktop was turned off. |
 | OS | Raspberry Pi OS **64-bit with desktop** (chosen over Lite 2026-12-11, so the Pi is easy to work on later). pygame-ce publishes 64-bit ARM wheels; on 32-bit it may build from source, which is the font-module failure again. Verified 2026-12-11: pygame-ce 2.5.8 (SDL 2.32.10) installs as a prebuilt wheel on the Pi's Python 3.13.5, font module included. The app autostarts inside the desktop session, not as a system service. |
 | Display | Hosyond 7″ DSI, 800×480, capacitive, 2.2 W. Video and touch over the DSI ribbon; 5 V from the Pi's header (2-pin lead to pins 4/6, or the board's contacts when the Pi is bolted to its standoffs — one, not both). Mounting holes match Pi 3 and Pi 4, which share a footprint. **Detected automatically** by the stock `display_auto_detect=1`; no panel line in `config.txt` (verified 2026-12-11). The first boot shows the splash then goes dark through its resize-and-reboot, which looks like a panel fault but isn't. |
 | Power | Official Pi supply into the Pi's normal power input: 5.1 V 2.5 A micro-USB (Pi 3) or 5.1 V 3 A USB-C (Pi 4). The display is fed from that. Nothing is injected into the header. |
@@ -309,9 +315,25 @@ Consequences worth knowing:
   The display depends on the USB copy. Expected, since it's one output mirrored
   to both ports, but unverified.
 - That Live isn't echoing the Circuit's DIN input back out to it (MIDI loop).
-- **Pi 3 rendering load.** `Renderer.draw()` redraws the whole screen at 60 fps,
-  which is trivial on a Mac and comfortable on a Pi 4 but untested on a Pi 3.
-  If a Pi 3 runs hot or laggy, lower the frame rate or redraw only on change.
+- **Pi 3 rendering load — measured, too heavy.** The build Pi is a Pi 3 with
+  1 GB, not the 4B. On it (2026-12-11), `Renderer.draw()` alone takes
+  24.3 ms per frame on the macro view and 19.8 ms on the library (Mac: 5.3 and
+  8.4), so the 60 fps loop can't keep up and holds `python` at 100% of a core.
+  A profile on the Mac puts over half the macro frame in `arc()`, which draws
+  each ring as ~135 small circles, and most of the rest in re-rendering text
+  every frame; the library frame is dominated by text. PipeWire also sat at
+  ~25% of a core, probably because `pygame.init()` opened an audio stream the
+  app never uses.
+
+  **Fixed in code, not yet re-measured on the Pi.** The renderer now caches
+  rendered text, text measurements and layouts, and each knob ring as a
+  surface, and `main()` starts only the display and font modules, so no audio
+  device is opened. On the Mac this made the macro frame about 5× faster and
+  the library about 2.5–3× faster, with pixel-identical output across eight
+  test frames. Scaled to the Pi 3 that suggests roughly 5 ms and 7 ms, which
+  is an estimate to confirm. If the Pi still runs hot, the next step is
+  skipping frames when nothing has changed, and after that lowering the cap
+  to 30 fps.
 
 **Phases.**
 

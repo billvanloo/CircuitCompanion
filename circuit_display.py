@@ -66,6 +66,7 @@ ACCENT = {0: S1, 1: S2}
 ACCENT_DIM = {0: S1_DIM, 1: S2_DIM}
 
 FONT_FAMILIES = "helveticaneue,helvetica,arial,dejavusans,freesans"
+RENDER_CACHE_MAX = 2000   # rendered strings and layouts kept before the cache is flushed
 
 CHIPS_H = 27
 GRID_X, GRID_PAD_Y = 18, 6
@@ -537,23 +538,48 @@ class Renderer:
         self.f_cellnum = f(9, True)
         self.f_cellname = f(11)
         self.f_big = f(19, True)
+        # Redrawing everything every frame is too slow on a Pi 3 (see CLAUDE.md), so
+        # anything that comes out the same each time is built once and reused.
+        self._cache = {}
+        self._rings = {}
+        self._tints = {}
+        self._veil = None
 
     # ---- helpers -----------------------------------------------------------------------
 
+    def cached(self, key, make):
+        v = self._cache.get(key)
+        if v is None:
+            if len(self._cache) >= RENDER_CACHE_MAX:
+                self._cache.clear()
+            v = self._cache[key] = make()
+        return v
+
     def text(self, font, s, color, x, y, anchor="topleft"):
-        img = font.render(s, True, color)
+        img = self.cached(("text", id(font), s, color), lambda: font.render(s, True, color))
         r = img.get_rect(**{anchor: (x, y)})
         self.surf.blit(img, r)
         return r
 
+    def size(self, font, s):
+        return self.cached(("size", id(font), s), lambda: font.size(s))
+
     def ellipsize(self, font, s, max_w):
+        return self.cached(("ellipsize", id(font), s, max_w),
+                           lambda: self._ellipsize(font, s, max_w))
+
+    def wrap(self, font, s, max_w, max_lines=2):
+        return self.cached(("wrap", id(font), s, max_w, max_lines),
+                           lambda: self._wrap(font, s, max_w, max_lines))
+
+    def _ellipsize(self, font, s, max_w):
         if font.size(s)[0] <= max_w:
             return s
         while s and font.size(s + "…")[0] > max_w:
             s = s[:-1]
         return s.rstrip() + "…"
 
-    def wrap(self, font, s, max_w, max_lines=2):
+    def _wrap(self, font, s, max_w, max_lines):
         if font.size(s)[0] <= max_w:
             return [s]
         words, lines, line = s.split(" "), [], ""
@@ -563,7 +589,7 @@ class Renderer:
                 line = trial
                 continue
             if not line:
-                return [self.ellipsize(font, s, max_w)]
+                return [self._ellipsize(font, s, max_w)]
             lines.append(line)
             line = " ".join(words[i:])
             break
@@ -571,7 +597,7 @@ class Renderer:
             lines.append(line)
             line = ""
         if line and len(lines) < max_lines:
-            lines.append(self.ellipsize(font, line, max_w))
+            lines.append(self._ellipsize(font, line, max_w))
         return lines[:max_lines]
 
     def rounded(self, rect, color, radius, width=0):
@@ -580,13 +606,23 @@ class Renderer:
     def arc(self, cx, cy, r, frac, color, thick=5):
         if frac <= 0:
             return
+        key = (r, frac, color, thick)
+        img = self._rings.get(key)
+        if img is None:
+            img = self._rings[key] = self._ring(r, frac, color, thick)
+        self.surf.blit(img, (cx - r - thick, cy - r - thick))
+
+    def _ring(self, r, frac, color, thick):
+        o = r + thick
+        img = pygame.Surface((2 * o + 1, 2 * o + 1), pygame.SRCALPHA)
         start, sweep = math.radians(135), math.radians(270) * frac
         steps = max(2, int(sweep / math.radians(2)))
         for i in range(steps + 1):
             a = start + sweep * i / steps
-            pygame.draw.circle(self.surf, color,
-                               (round(cx + r * math.cos(a)), round(cy + r * math.sin(a))),
+            pygame.draw.circle(img, color,
+                               (round(o + r * math.cos(a)), round(o + r * math.sin(a))),
                                thick // 2)
+        return img
 
     # ---- chrome --------------------------------------------------------------------------
 
@@ -596,8 +632,10 @@ class Renderer:
             x0, active = i * (W // 2), (i == app.current)
             s, col = app.synths[i], ACCENT[i]
             if active:
-                tint = pygame.Surface((W // 2, TABS_H), pygame.SRCALPHA)
-                tint.fill((*col, 14))
+                tint = self._tints.get(col)
+                if tint is None:
+                    tint = self._tints[col] = pygame.Surface((W // 2, TABS_H), pygame.SRCALPHA)
+                    tint.fill((*col, 14))
                 S.blit(tint, (x0, 0))
                 pygame.draw.rect(S, col, (x0, TABS_H - 3, W // 2, 3))
             who = col if active else tuple(int(c * 0.55) for c in col)
@@ -657,7 +695,7 @@ class Renderer:
                 head, suffix = cp.dest_label(sl["dest"], s.patch)
                 dtxt = f"{sl['depth']:+d}"
                 dcol = AMBER if sl["depth"] < 0 else MUTED
-                name_w = inner_w - self.f_depth.size(dtxt)[0] - 8
+                name_w = inner_w - self.size(self.f_depth, dtxt)[0] - 8
                 lines = ([self.ellipsize(self.f_dest, head, name_w)] if one_line
                          else self.wrap(self.f_dest, head, name_w, 2))
                 line_h = self.f_dest.get_linesize() - 2
@@ -667,7 +705,7 @@ class Renderer:
                 for i, ln in enumerate(lines):
                     r = self.text(self.f_dest, ln, TEXT, x + 12, ly)
                     if (i == len(lines) - 1 and suffix
-                            and r.right + 4 + self.f_mm.size(suffix)[0] <= x + 12 + name_w):
+                            and r.right + 4 + self.size(self.f_mm, suffix)[0] <= x + 12 + name_w):
                         self.text(self.f_mm, suffix, MUTED, r.right + 4, ly + 3)
                     ly += line_h
                 self.text(self.f_depth, dtxt, dcol, x + 12 + inner_w, dy + 1, "topright")
@@ -692,7 +730,7 @@ class Renderer:
         cx, cy = GRID_X, TABS_H + 4
         chips = [("All 64", None)] + [(cp.category_name(c), c) for c in lib.categories(cur)]
         for label, val in chips:
-            w = self.f_chip.size(label)[0] + 18
+            w = self.size(self.f_chip, label)[0] + 18
             r = pygame.Rect(cx, cy, w, 19)
             on = (app.filter == val)
             self.rounded(r, acc if on else PANEL, 10)
@@ -750,9 +788,10 @@ class Renderer:
 
     def scan_overlay(self, app):
         sc = app.scanner
-        veil = pygame.Surface((W, H - TABS_H - FOOT_H), pygame.SRCALPHA)
-        veil.fill((12, 12, 15, 234))
-        self.surf.blit(veil, (0, TABS_H))
+        if self._veil is None:
+            self._veil = pygame.Surface((W, H - TABS_H - FOOT_H), pygame.SRCALPHA)
+            self._veil.fill((12, 12, 15, 234))
+        self.surf.blit(self._veil, (0, TABS_H))
         acc = ACCENT[sc.loc]
         cy = TABS_H + (H - TABS_H - FOOT_H) // 2
         self.text(self.f_big, f"Reading Synth {sc.loc + 1} patches", TEXT, W // 2, cy - 42, "center")
@@ -788,7 +827,10 @@ def main():
     ap.add_argument("--screenshot", metavar="PNG", help="render one frame and exit")
     args = ap.parse_args()
 
-    pygame.init()
+    # Not pygame.init(): that also starts the mixer, which opens an audio device
+    # the app never uses and keeps the sound server busy.
+    pygame.display.init()
+    pygame.font.init()
     pygame.display.set_caption("Circuit macros")
     screen = pygame.display.set_mode((W, H), pygame.FULLSCREEN if args.fullscreen else 0)
     if args.fullscreen:
