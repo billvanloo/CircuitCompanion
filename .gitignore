@@ -5,3 +5,5 @@ venv/
 circuit-env/
 .DS_Store
 library.json
+setlist.json
+backups/

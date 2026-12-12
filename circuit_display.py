@@ -2,23 +2,32 @@
 """
 circuit_display.py — macro knob companion display for the Novation Circuit.
 
-Two views:
-  Macros   — what the eight knobs are wired to on the current patch.
-  Library  — a full-screen overlay showing all 64 patch slots by name.
+Pages (Menu, top right, reaches all of them; Done comes back):
+  Macros        — what the eight knobs are wired to on the current patch.
+  Library       — all 64 patch slots by name; Scan reads them.
+  Patch detail  — every setting of the current sound, and its mod matrix.
+  Drums         — what the drum knobs are set to; the display follows drum mode.
+  Drum samples  — pick a drum's sample by number.
+  Mixer & FX    — levels, pans and sends as the Circuit's knobs turn (read-only).
+  FX settings   — session settings with no knob on the Circuit (sent from here).
+  Setlist       — sessions in order; Next and Prev queue them for the pattern end.
+  Backup        — every complete scan saves the 64-patch bank as a .syx file.
 
-v1 only reads: it asks the Circuit for patch dumps, and the library scan sends
-program changes to step through slots. Nothing else is written. That is a
-scoping choice rather than a rule — selecting patches and drum samples from
-here is a planned later phase. See CLAUDE.md.
+What it sends: patch dump requests, program changes during a scan, drum sample
+selection, session FX settings and session changes. Never anything that writes
+the Circuit's flash. See CLAUDE.md.
 
 Usage:
   python3 circuit_display.py                # window, real Circuit over USB
   python3 circuit_display.py --fullscreen   # for the 800x480 panel on the Pi
   python3 circuit_display.py --demo         # no Circuit needed; keys simulate knobs
+  python3 circuit_display.py --demo --page drums --screenshot out.png
 
 Keys:  1 / 2   show Synth 1 / 2          L    open / close the library
-       R       re-read both patches      S    scan this synth's library
-       F       fullscreen                Esc  close library, or quit
+       M       open / close the menu     S    scan this synth's library
+       R       re-read both patches      F    fullscreen
+       PgDn / PgUp   setlist next / previous (queued)
+       Esc     stop a scan, leave a page, or quit
   demo only:   1-8 turn Synth 1 knobs, Q W E R T Y U I turn Synth 2 (Shift = down)
 
 Setup (macOS):  pip install -r requirements.txt
@@ -50,6 +59,15 @@ SCAN_TIMEOUT_S = 0.60     # give up on a slot, retry once, then move on
 SCAN_ARM_S = 3.0          # after a first tap on Scan, how long a second tap starts it
 LIBRARY_FILE = Path(__file__).with_name("library.json")
 
+FX_SEND_S = 0.04          # min gap between sends while dragging an FX setting
+SESSION_LOAD_S = 0.30     # after an instant session change, wait before re-reading patches
+SESSION_WATCH_S = 30.0    # after queueing a session, keep re-reading patches this long...
+SESSION_POLL_S = 1.0      # ...this often, to notice when the switch lands
+HIT_FLASH_S = 0.15        # drum hit indicator
+BACKUP_DIR = Path(__file__).with_name("backups")
+BACKUP_KEEP = 30          # newest bank files kept
+SETLIST_FILE = Path(__file__).with_name("setlist.json")
+
 # ---- Look ---------------------------------------------------------------------
 
 W, H = 800, 480
@@ -64,6 +82,7 @@ FAINT, GHOST = (85, 85, 95), (67, 67, 76)
 S1, S1_DIM = (255, 60, 174), (90, 31, 67)
 S2, S2_DIM = (53, 227, 163), (26, 90, 68)
 AMBER = (224, 162, 74)
+S3, S3_DIM = (96, 160, 255), (33, 55, 92)      # drums and session pages
 ACCENT = {0: S1, 1: S2}
 ACCENT_DIM = {0: S1_DIM, 1: S2_DIM}
 
@@ -74,9 +93,21 @@ CHIPS_H = 27
 GRID_X, GRID_PAD_Y = 18, 6
 CELL_W, CELL_H, CELL_GAP = 92, 40, 4
 PAGE_GAP = 9
-# Library / Done button: drawn chip-sized in the top-right corner, but its touch
+# Menu / Done button: drawn chip-sized in the top-right corner, but its touch
 # area fills the strip between the tabs and the library grid, clear of the cards.
-LIB_BTN_HIT = pygame.Rect(700, TABS_H, W - 700, CHIPS_H + GRID_PAD_Y)
+MENU_BTN_HIT = pygame.Rect(700, TABS_H, W - 700, CHIPS_H + GRID_PAD_Y)
+BODY_Y = TABS_H + CHIPS_H + GRID_PAD_Y       # where page content starts below the chip row
+
+KNOB_PAGES = ("macros", "drums", "mixer")    # pages the display may switch between by itself
+MENU_ITEMS = [("Library", "64 patch names", "library"),
+              ("Patch detail", "every setting of the sound", "patch"),
+              ("Drums", "what the drum knobs do", "drums"),
+              ("Drum samples", "pick a sample by number", "samples"),
+              ("Mixer & FX", "levels, pans and sends", "mixer"),
+              ("FX settings", "no knob on the Circuit", "fx"),
+              ("Setlist", "queue sessions in order", "setlist"),
+              ("Backup", "save all 64 patches", "backup")]
+PATCH_TABS = [title for title, _ in cp.PATCH_PAGES] + ["Mod matrix"]
 
 
 # ==============================================================================
@@ -122,6 +153,87 @@ class Library:
         seen = {e["category"] for e in self.slots[loc]
                 if isinstance(e, dict) and e.get("name")}
         return sorted(seen, key=cp.category_name)
+
+
+class Setlist:
+    """An ordered list of sessions (0–31) and where you are in it, kept on disk."""
+
+    def __init__(self, persist=True):
+        self.persist = persist
+        self.sessions, self.pos, self.selected = [], 0, None
+        if persist:
+            self.load()
+
+    def load(self):
+        try:
+            raw = json.loads(SETLIST_FILE.read_text())
+            self.sessions = [s for s in raw.get("sessions", [])
+                             if isinstance(s, int) and 0 <= s < cp.SESSION_COUNT]
+            self.pos = min(max(int(raw.get("pos", 0)), 0), max(len(self.sessions) - 1, 0))
+        except Exception:
+            pass
+
+    def save(self):
+        if not self.persist:
+            return
+        try:
+            SETLIST_FILE.write_text(json.dumps({"sessions": self.sessions, "pos": self.pos}))
+        except Exception as e:
+            print(f"Could not write {SETLIST_FILE.name}: {e}", file=sys.stderr)
+
+    def add(self, session):
+        self.sessions.append(session)
+        self.save()
+
+    def remove(self, i):
+        del self.sessions[i]
+        self.pos = min(self.pos, max(len(self.sessions) - 1, 0))
+        self.selected = None if not self.sessions else min(i, len(self.sessions) - 1)
+        self.save()
+
+    def move(self, i, step):
+        j = i + step
+        if not 0 <= j < len(self.sessions):
+            return i
+        s = self.sessions
+        s[i], s[j] = s[j], s[i]
+        if self.pos in (i, j):
+            self.pos = j if self.pos == i else i
+        self.save()
+        return j
+
+    def clear(self):
+        self.sessions, self.pos, self.selected = [], 0, None
+        self.save()
+
+
+class SessionState:
+    """
+    What the display knows about the current session's drums, mixer and FX.
+
+    None of it can be asked for: values arrive as the Circuit's knobs turn, or as
+    they are set from the screen, and a session change forgets them. None means
+    unknown, and the pages show it dimmed, like an untouched macro.
+    """
+
+    def __init__(self):
+        n = len(cp.DRUM_PARAMS)
+        self.drums = [[None] * n for _ in range(4)]
+        self.drum_live = [[0.0] * n for _ in range(4)]
+        self.drum_hit = [0.0] * 4
+        self.mix = {}                  # (row, part) -> value; row in reverb/delay/level/pan
+        self.mix_live = {}
+        self.master_filter = None
+        self.fx = {}                   # FX_SETTINGS key -> value
+        self.nrpn = [None, None]       # MSB, LSB last selected on channel 16
+
+    def part_value(self, row, part):
+        """Mixer page value; drum levels and pans live with the drums on channel 10."""
+        if part >= 2 and row in ("level", "pan"):
+            d = part - 2
+            i = cp.DRUM_PARAMS.index(row)
+            return self.drums[d][i], self.drum_live[d][i]
+        return self.mix.get((row, part)), self.mix_live.get((row, part), 0.0)
 
 
 # ==============================================================================
@@ -260,6 +372,8 @@ class Scanner:
             # going back to the known starting slot is as good as a match.
             if not self.cancelled or home is None:
                 self.note = "sound restored, but the slot on the Circuit may not match"
+        if not self.cancelled:
+            self.app.library.scanned_at[self.loc] = time.time()
         self.app.library.save()
         self.app.request_dump(self.loc, PC_DUMP_DELAY_S)
         if self.cancelled:
@@ -267,10 +381,15 @@ class Scanner:
             self.app.last_msg = (f"Scan stopped · Synth {self.loc + 1} put back"
                                  + (f" · {self.note}" if self.note else ""))
             return
-        self.app.library.scanned_at[self.loc] = time.time()
         self.phase = "done"
+        # Both synths share one bank, so any complete scan is a full patch backup.
+        missing = sum(d is None for d in self.data)
+        if missing:
+            backup = f"not backed up: {missing} slots unread"
+        else:
+            backup = "backed up" if self.app.save_backup(self.data) else "backup failed"
         self.app.last_msg = (f"Scanned Synth {self.loc + 1} in {now - self.started:.0f} s"
-                             + (f" · {self.note}" if self.note else ""))
+                             + (f" · {self.note}" if self.note else "") + f" · {backup}")
 
     def cancel(self):
         if self.before is None:              # nothing loaded yet, so nothing to put back
@@ -291,6 +410,7 @@ class Scanner:
 class SynthState:
     def __init__(self):
         self.patch = None
+        self.payload = None
         self.values = [0] * 8
         self.touched = set()
         self.live_until = [0.0] * 8
@@ -304,12 +424,24 @@ class App:
         self.library = Library()
         self.current = 0
         self.current_slot = [None, None]
-        self.overlay = False
+        self.page = "macros"
         self.filter = None
         self.scanner = None
-        self.scan_armed_until = 0.0
-        self.chip_rects = []
-        self.scan_rect = self.stop_rect = None
+        self.armed = {}                     # two-tap buttons: name -> armed until
+        self.hits, self.drags = [], []      # touch targets from the last frame drawn
+        self.dragging = None
+        self.session = SessionState()
+        self.setlist = Setlist(persist=not demo)
+        self.session_index = None           # session known to be loaded (0–31)
+        self.session_next = None            # session queued, not yet landed
+        self.session_watch_until = 0.0
+        self.next_session_poll = 0.0
+        self.watch_from = [None, None]      # patch bytes when the queued switch was sent
+        self.samples_drum = 0
+        self.patch_tab = 0
+        self.setlist_edit = False
+        self.fx_sent, self.fx_pending = {}, {}
+        self.backups = []
         self.last_switch = 0.0
         self.last_msg = "Waiting for first knob move"
         self.inport = self.outport = None
@@ -395,10 +527,15 @@ class App:
             return
 
         self.pump_sends(now)
+        self.pump_fx(now)
         for loc in (0, 1):
             if self.nrpn_pending[loc] and now >= self.nrpn_redump_at[loc]:
                 self.nrpn_pending[loc] = False
                 self.request_dump(loc)
+        if now < self.session_watch_until and now >= self.next_session_poll:
+            self.next_session_poll = now + SESSION_POLL_S
+            self.request_dump(0)
+            self.request_dump(1, DUMP_SPACING_S)
 
     def handle(self, msg, now):
         t = msg.type
@@ -412,7 +549,11 @@ class App:
             patch = cp.decode_patch(msg.data)
             loc = patch["location"]
             s = self.synths[loc]
-            s.patch, s.read_at = patch, now
+            payload = cp.patch_bytes(msg.data)
+            if (now < self.session_watch_until and self.watch_from[loc] is not None
+                    and payload != self.watch_from[loc]):
+                self.session_landed(loc, now)
+            s.patch, s.payload, s.read_at = patch, payload, now
             for k in range(8):
                 if k not in s.touched:
                     s.values[k] = patch["macros"][k]["position"]
@@ -439,11 +580,12 @@ class App:
                 self.switch_to(ch, now, force=True)
                 self.last_msg = f"Synth {ch + 1} · patch {msg.program + 1:02d}"
             elif ch == cp.SESSION_CHANNEL:
-                for loc in (0, 1):
-                    self.synths[loc].touched.clear()
-                    self.current_slot[loc] = None
-                    self.request_dump(loc, PC_DUMP_DELAY_S + loc * DUMP_SPACING_S)
-                self.last_msg = "Session change"
+                p = msg.program
+                if 64 <= p < 64 + cp.SESSION_COUNT:
+                    self.session_queued(p - 64, now)
+                else:
+                    self.session_loaded(p if p < cp.SESSION_COUNT else None, now)
+                    self.last_msg = "Session change"
             return
 
         if t == "control_change" and ch in (0, 1):
@@ -453,6 +595,52 @@ class App:
             elif c in (6, 38, 98, 99):
                 self.nrpn_pending[ch] = True
                 self.nrpn_redump_at[ch] = max(self.nrpn_redump_at[ch], now + NRPN_REDUMP_S)
+            return
+
+        if ch == cp.DRUM_CHANNEL:
+            self.handle_drum(msg, now)
+        elif ch == cp.SESSION_CHANNEL and t == "control_change":
+            self.handle_session_cc(msg.control, msg.value, now)
+
+    def handle_drum(self, msg, now):
+        ss = self.session
+        if msg.type == "note_on" and msg.velocity > 0 and msg.note in cp.DRUM_NOTES:
+            ss.drum_hit[cp.DRUM_NOTES[msg.note]] = now + HIT_FLASH_S
+        elif msg.type == "control_change" and msg.control in cp.DRUM_CC_LOOKUP:
+            d, i = cp.DRUM_CC_LOOKUP[msg.control]
+            ss.drums[d][i] = msg.value
+            ss.drum_live[d][i] = now + LIVE_GLOW_S
+            param = cp.DRUM_PARAMS[i]
+            # Level and pan are mixer-mode knobs; following them to the drum page
+            # would bounce between pages while mixing. Unverified on hardware.
+            self.follow("mixer" if param in ("level", "pan") else "drums", now)
+            self.last_msg = f"Drum {d + 1} · {param} · CC {msg.control} = {msg.value}"
+
+    def handle_session_cc(self, c, v, now):
+        ss = self.session
+        if c in (99, 98):
+            ss.nrpn[0 if c == 99 else 1] = v
+            return
+        if c == 6:
+            s = cp.FX_BY_NRPN.get(tuple(ss.nrpn))
+            if s:
+                ss.fx[s["key"]] = min(v, s["max"])
+            return
+        if c == 38:
+            return
+        if c in cp.FX_BY_CC:
+            ss.fx[cp.FX_BY_CC[c]["key"]] = v
+        elif c == cp.MASTER_FILTER_CC:
+            # The master filter has its own knob and is ridden while playing, so it
+            # updates the mixer page without pulling the display there.
+            ss.master_filter = v
+            ss.mix_live["filter"] = now + LIVE_GLOW_S
+        elif c in cp.SESSION_CC_LOOKUP:
+            row, part = cp.SESSION_CC_LOOKUP[c]
+            ss.mix[(row, part)] = v
+            ss.mix_live[(row, part)] = now + LIVE_GLOW_S
+            self.follow("mixer", now)
+            self.last_msg = f"{cp.PARTS[part]} · {row} · CC {c} = {v}"
 
     # ---- Behaviour -------------------------------------------------------------------
 
@@ -461,7 +649,11 @@ class App:
         s.values[k] = value
         s.touched.add(k)
         s.live_until[k] = now + LIVE_GLOW_S
-        self.switch_to(synth, now)
+        if self.page in KNOB_PAGES and self.page != "macros":
+            if now - self.last_switch >= TAB_DWELL_S:
+                self.page, self.current, self.last_switch = "macros", synth, now
+        else:
+            self.switch_to(synth, now)
         self.last_msg = f"Synth {synth + 1} · knob {k + 1} · CC {cp.MACRO_CC_FIRST + k} = {value}"
 
     def switch_to(self, synth, now, force=False):
@@ -469,19 +661,256 @@ class App:
             return
         if force or now - self.last_switch >= TAB_DWELL_S:
             self.current, self.last_switch, self.filter = synth, now, None
-            self.scan_armed_until = 0.0
+            self.armed.clear()
+
+    def follow(self, page, now):
+        """Show the page for knobs the Circuit is sending, if the user isn't elsewhere."""
+        if self.page in KNOB_PAGES and self.page != page and now - self.last_switch >= TAB_DWELL_S:
+            self.page, self.last_switch = page, now
+
+    def open_page(self, page):
+        self.page, self.filter = page, None
+        self.armed.clear()
+        if page == "backup":
+            self.refresh_backups()
 
     def toggle_library(self):
-        self.overlay, self.filter = not self.overlay, None
-        self.scan_armed_until = 0.0
+        self.open_page("macros" if self.page == "library" else "library")
+
+    def tap_twice(self, name, now):
+        """True on the second tap within SCAN_ARM_S; a first tap only arms `name`."""
+        if now < self.armed.get(name, 0.0):
+            self.armed.clear()
+            return True
+        self.armed = {name: now + SCAN_ARM_S}
+        return False
+
+    def is_armed(self, name, now):
+        return now < self.armed.get(name, 0.0)
 
     def scan_tapped(self, now):
         # Touch needs two taps: a stray one only arms it, and it disarms on its own.
-        if now < self.scan_armed_until:
-            self.scan_armed_until = 0.0
+        if self.tap_twice("scan", now):
             self.start_scan()
+
+    def backup_tapped(self, now):
+        if self.tap_twice("backup", now):
+            self.start_scan()
+
+    # ---- Touch dispatch ---------------------------------------------------------------
+
+    def press(self, x, y, now):
+        for r, fn in reversed(self.drags):
+            if r.collidepoint(x, y):
+                self.dragging = fn
+                fn(x, now, False)
+                return
+        for r, fn in reversed(self.hits):
+            if r.collidepoint(x, y):
+                fn(now)
+                return
+
+    def drag_to(self, x, now):
+        if self.dragging:
+            self.dragging(x, now, False)
+
+    def release(self, x, now):
+        if self.dragging:
+            fn, self.dragging = self.dragging, None
+            fn(x, now, True)
+
+    # ---- Sending -------------------------------------------------------------------------
+
+    def send_blocked(self):
+        """Why nothing can be sent right now, or None. A scan owns the port."""
+        if self.scanning:
+            return "a scan is running"
+        if not self.demo and self.outport is None:
+            return "Circuit not connected"
+        return None
+
+    def send(self, kind, **fields):
+        """Send one message to the Circuit. Demo mode pretends."""
+        reason = self.send_blocked()
+        if reason:
+            self.last_msg = f"Not sent: {reason}"
+            return False
+        if self.demo:
+            return True
+        import mido
+        self.outport.send(mido.Message(kind, **fields))
+        return True
+
+    def set_drum_sample(self, d, sample, now):
+        ss = self.session
+        if self.send("control_change", channel=cp.DRUM_CHANNEL,
+                     control=cp.DRUM_CCS[d][0], value=sample):
+            ss.drums[d][0] = sample
+            ss.drum_live[d][0] = now + LIVE_GLOW_S
+            self.last_msg = f"Drum {d + 1} · sample {sample + 1}"
+
+    def set_fx(self, key, value, now, final=True):
+        """Set a session FX setting. While dragging, sends are throttled to FX_SEND_S."""
+        s = cp.FX_BY_KEY[key]
+        value = max(0, min(s["max"], value))
+        reason = self.send_blocked()
+        if reason:
+            self.last_msg = f"Not sent: {reason}"
+            return
+        self.session.fx[key] = value
+        last = self.fx_sent.get(key)
+        if final or last is None or now - last >= FX_SEND_S:
+            self._send_fx(key, value, now)
         else:
-            self.scan_armed_until = now + SCAN_ARM_S
+            self.fx_pending[key] = value
+
+    def step_fx(self, key, step, now):
+        # An unknown value steps from the guide's default: the Circuit can't be asked.
+        v = self.session.fx.get(key)
+        self.set_fx(key, (cp.FX_BY_KEY[key]["default"] if v is None else v) + step, now)
+
+    def _send_fx(self, key, value, now):
+        s = cp.FX_BY_KEY[key]
+        pairs = (((s["cc"], value),) if "cc" in s else cp.nrpn_controls(*s["nrpn"], value))
+        for control, v in pairs:
+            if not self.send("control_change", channel=cp.SESSION_CHANNEL, control=control, value=v):
+                return
+        self.fx_sent[key] = now
+        self.fx_pending.pop(key, None)
+        names = s.get("names")
+        self.last_msg = f"{s['group']} {s['label']} = {names[value] if names else value}"
+
+    def pump_fx(self, now):
+        for key, value in list(self.fx_pending.items()):
+            if now - self.fx_sent.get(key, 0.0) >= FX_SEND_S:
+                self._send_fx(key, value, now)
+
+    # ---- Sessions and the setlist -------------------------------------------------------
+
+    def select_session(self, index, now, queued=True):
+        if not self.send("program_change", channel=cp.SESSION_CHANNEL,
+                         program=cp.session_program(index, queued)):
+            return False
+        if queued:
+            self.session_queued(index, now)
+            self.last_msg = f"Session {index + 1} queued · switches at the end of the pattern"
+        else:
+            self.session_loaded(index, now)
+            self.last_msg = f"Session {index + 1}"
+        return True
+
+    def session_queued(self, index, now):
+        """A queued switch: nothing changes until the pattern ends, so watch for it."""
+        self.session_next = index
+        self.session = SessionState()
+        self.watch_from = [s.payload for s in self.synths]
+        self.session_watch_until = now + SESSION_WATCH_S
+        self.next_session_poll = now + SESSION_POLL_S
+
+    def session_loaded(self, index, now):
+        self.session_index, self.session_next = index, None
+        self.session = SessionState()
+        self.watch_from = [None, None]
+        self.session_watch_until = now + 5 * SESSION_POLL_S     # a slow load still gets read
+        self.next_session_poll = now + SESSION_LOAD_S + SESSION_POLL_S
+        for loc in (0, 1):
+            self.synths[loc].touched.clear()
+            self.current_slot[loc] = None
+            self.request_dump(loc, SESSION_LOAD_S + loc * DUMP_SPACING_S)
+
+    def session_landed(self, loc, now):
+        """A re-read found a different sound after a queued switch: it has happened."""
+        self.synths[loc].touched.clear()
+        self.current_slot[loc] = None
+        self.watch_from[loc] = None
+        if self.session_next is not None:
+            self.session_index, self.session_next = self.session_next, None
+            self.last_msg = f"Session {self.session_index + 1} loaded"
+        self.session_watch_until = min(self.session_watch_until, now + 2 * SESSION_POLL_S)
+
+    def setlist_step(self, step, now):
+        sl = self.setlist
+        if not sl.sessions:
+            self.last_msg = "The setlist is empty: add sessions in Edit"
+            return
+        target = sl.pos + step
+        if not 0 <= target < len(sl.sessions):
+            self.last_msg = "End of the setlist" if step > 0 else "Start of the setlist"
+            return
+        if self.select_session(sl.sessions[target], now, queued=True):
+            sl.pos = target
+            sl.save()
+
+    def setlist_now(self, now):
+        sl = self.setlist
+        if sl.sessions:
+            self.select_session(sl.sessions[sl.pos], now, queued=False)
+
+    def setlist_row(self, i, now):
+        sl = self.setlist
+        if self.setlist_edit:
+            sl.selected = i
+        elif self.select_session(sl.sessions[i], now, queued=True):
+            sl.pos = i
+            sl.save()
+
+    def set_setlist_edit(self, on):
+        self.setlist_edit = on
+        self.setlist.selected = None
+        self.armed.clear()
+
+    def setlist_move(self, step):
+        sl = self.setlist
+        if sl.selected is not None:
+            sl.selected = sl.move(sl.selected, step)
+
+    def setlist_remove(self):
+        sl = self.setlist
+        if sl.selected is not None:
+            removed = sl.sessions[sl.selected]
+            sl.remove(sl.selected)
+            self.last_msg = f"Removed session {removed + 1}"
+
+    def setlist_clear(self, now):
+        if self.setlist.sessions and self.tap_twice("clear", now):
+            self.setlist.clear()
+            self.last_msg = "Setlist cleared"
+
+    def open_samples(self, d):
+        self.samples_drum = d
+        self.open_page("samples")
+
+    def session_tapped(self, index, now):
+        sl = self.setlist
+        if self.setlist_edit:
+            sl.add(index)
+            sl.selected = len(sl.sessions) - 1
+            self.last_msg = f"Added session {index + 1} as entry {len(sl.sessions)}"
+        elif self.select_session(index, now, queued=True) and index in sl.sessions:
+            sl.pos = sl.sessions.index(index)
+            sl.save()
+
+    # ---- Backups ------------------------------------------------------------------------
+
+    def save_backup(self, payloads):
+        try:
+            BACKUP_DIR.mkdir(exist_ok=True)
+            path = BACKUP_DIR / time.strftime("circuit-patches-%Y%m%d-%H%M%S.syx")
+            path.write_bytes(cp.bank_file(payloads))
+            for old in sorted(BACKUP_DIR.glob("circuit-patches-*.syx"))[:-BACKUP_KEEP]:
+                old.unlink()
+        except Exception as e:
+            print(f"Could not write a backup: {e}", file=sys.stderr)
+            return None
+        self.refresh_backups()
+        return path
+
+    def refresh_backups(self):
+        try:
+            files = sorted(BACKUP_DIR.glob("circuit-patches-*.syx"), reverse=True)
+            self.backups = [(f.name, f.stat().st_mtime, f.stat().st_size) for f in files]
+        except Exception:
+            self.backups = []
 
     def cancel_scan(self):
         if self.scanning:
@@ -500,10 +929,11 @@ class App:
     # ---- Demo data ------------------------------------------------------------------------
 
     def _load_demo(self):
-        def mk(name, cat, slots, positions, mm):
-            p = [0] * cp.PATCH_DATA_LEN
-            p[0:16] = list(name.ljust(16).encode())
+        def mk(name, cat, slots, positions, mm, tweaks={}):
+            p = cp.default_payload(name)
             p[16] = cat
+            for o, v in tweaks.items():
+                p[o] = v
             for n, (s1, s2, d, dst) in mm.items():
                 o = cp.MODMATRIX_BASE + (n - 1) * 4
                 p[o:o + 4] = [s1, s2, d + 64, dst]
@@ -526,7 +956,9 @@ class App:
             [(56, 0, 127, 15)],
         ], [0, 0, 17, 17, 10, 0, 0, 0],
             {1: (6, 0, 30, 12), 2: (11, 0, 20, 1), 3: (9, 0, 12, 12), 4: (7, 0, 25, 5),
-             5: (4, 0, 40, 11), 6: (8, 0, 10, 14), 7: (12, 0, 33, 7)})
+             5: (4, 0, 40, 11), 6: (8, 0, 10, 14), 7: (12, 0, 33, 7)},
+            {36: 14, 45: 21, 55: 90, 63: 0, 64: 70, 66: 40, 70: 60, 73: 90, 84: 1, 89: 30,
+             91: 0b010110, 102: 50, 118: 1})
         init = mk("Initial Patch", 10, [
             [(6, 0, 50, 36), (7, 60, 127, 43), (53, 0, 127, -18), (21, 20, 127, 22)],
             [(51, 0, 127, 23)], [(33, 0, 127, 34)], [(52, 0, 127, -22)],
@@ -537,9 +969,23 @@ class App:
             data = cp.CIRCUIT_HEADER + (0, loc, 0) + tuple(raw)
             patch = cp.decode_patch(data)
             s = self.synths[loc]
-            s.patch, s.read_at = patch, time.monotonic()
+            s.patch, s.payload, s.read_at = patch, tuple(raw), time.monotonic()
             s.values = [m["position"] for m in patch["macros"]]
         self.current_slot = [34, 43]
+
+        # Session knowledge as if a few knobs had been turned: drum 4 untouched.
+        ss = self.session
+        for d, vals in enumerate([(0, 110, 64, 40, 0, 70, 64), (12, 95, 58, 80, 20, 64, 40),
+                                  (33, 70, None, 55, None, None, 88)]):
+            ss.drums[d] = list(vals)
+        ss.mix = {("level", 0): 100, ("level", 1): 88, ("pan", 0): 64, ("pan", 1): 30,
+                  ("reverb", 0): 40, ("reverb", 1): 72, ("reverb", 2): 10,
+                  ("delay", 0): 25, ("delay", 3): 60}
+        ss.master_filter = 50
+        ss.fx = {"rev_type": 3, "rev_decay": 90, "dly_sync": 20, "dly_ratio": 4, "sc1_src": 0,
+                 "sc1_depth": 70}
+        self.session_index = 2
+        self.setlist.sessions, self.setlist.pos = [0, 4, 2, 7, 11, 5], 2
         names = [
             ("Deep Sub",2),("Rubber Bass",2),("Acid Line",2),("Fat Saw Bass",2),("Wood Bass",2),
             ("Reese",2),("FM Thump",2),("Sub Drone",2),("Chill Waves",9),("Glass Pad",9),
@@ -581,6 +1027,12 @@ class Renderer:
         self.f_cellnum = f(9, True)
         self.f_cellname = f(11)
         self.f_big = f(19, True)
+        self.f_menu = f(20, True)
+        self.f_btn = f(16, True)
+        self.f_samp = f(30, True)
+        self.f_sect = f(11, True)
+        self.f_val = f(12, True)
+        self.chips_end = GRID_X
         # Redrawing everything every frame is too slow on a Pi 3 (see CLAUDE.md), so
         # anything that comes out the same each time is built once and reused.
         self._cache = {}
@@ -707,7 +1159,7 @@ class Renderer:
 
     # ---- macro view -----------------------------------------------------------------------
 
-    def macros(self, app, now):
+    def page_macros(self, app, now):
         S, cur = self.surf, app.current
         acc, acc_dim = ACCENT[cur], ACCENT_DIM[cur]
         s = app.synths[cur]
@@ -716,6 +1168,7 @@ class Renderer:
             cx, cy = CARD_POS[n]
             x, y = cx, cy + TABS_H
             rect = pygame.Rect(x, y, CARD_W, CARD_H)
+            self.hit(app, rect, lambda now: app.open_page("patch"))
             live, touched = now < s.live_until[k], k in s.touched
             self.rounded(rect, PANEL, 10)
             self.rounded(rect, acc if live else LINE, 10, 2 if live else 1)
@@ -762,36 +1215,19 @@ class Renderer:
 
         self.footer(app, f"Patch read {now - s.read_at:.0f} s ago" if s.read_at else "")
 
-    # ---- library overlay ---------------------------------------------------------------------
+    # ---- library -------------------------------------------------------------------------------
 
-    def library(self, app, now):
+    def page_library(self, app, now):
         cur = app.current
         acc, acc_dim = ACCENT[cur], ACCENT_DIM[cur]
         lib = app.library
 
-        app.chip_rects = []
-        cx, cy = GRID_X, TABS_H + 4
         chips = [("All 64", None)] + [(cp.category_name(c), c) for c in lib.categories(cur)]
-        for label, val in chips:
-            w = self.size(self.f_chip, label)[0] + 18
-            if cx + w > LIB_BTN_HIT.left:
-                break
-            r = pygame.Rect(cx, cy, w, 19)
-            on = (app.filter == val)
-            self.rounded(r, acc if on else PANEL, 10)
-            if not on:
-                self.rounded(r, LINE, 10, 1)
-            self.text(self.f_chip, label, BG if on else MUTED, r.centerx, r.centery, "center")
-            app.chip_rects.append((r, val))
-            cx += w + 5
+        self.chips(app, chips, app.filter, acc, lambda v: setattr(app, "filter", v))
 
-        top = TABS_H + CHIPS_H + GRID_PAD_Y
         for idx in range(64):
-            page, within = divmod(idx, 32)
-            row, col = divmod(within, 8)
-            x = GRID_X + col * (CELL_W + CELL_GAP)
-            y = top + page * (4 * (CELL_H + CELL_GAP) + PAGE_GAP) + row * (CELL_H + CELL_GAP)
-            rect = pygame.Rect(x, y, CELL_W, CELL_H)
+            rect = self.pad_rect(idx)
+            x, y = rect.topleft
             e = lib.entry(cur, idx)
             name = (e or {}).get("name", "")
             here = (app.current_slot[cur] == idx)
@@ -814,24 +1250,13 @@ class Renderer:
                 self.text(self.f_cellname, ln, tcol, x + 5, ly)
                 ly += 13
 
-        if app.scanning:
-            self.scan_overlay(app)
-            self.footer(app, "")
-            return
-
         when = lib.scanned_at[cur]
-        if when is None:
-            right = "Never scanned"
-        else:
-            d = max(0.0, time.time() - when)
-            right = ("Scanned just now" if d < 90 else
-                     f"Scanned {d / 3600:.0f} h ago" if d < 172800 else
-                     f"Scanned {d / 86400:.0f} days ago")
+        right = "Never scanned" if when is None else f"Scanned {ago(when)}"
         btn = self.scan_button(app, now)
         self.footer(app, right, btn.left - 12)
 
     def scan_button(self, app, now):
-        armed = now < app.scan_armed_until
+        armed = app.is_armed("scan", now)
         label = f"Tap again to scan Synth {app.current + 1}" if armed else "Scan"
         w = self.size(self.f_chip, label)[0] + 18
         fy = H - FOOT_H
@@ -841,7 +1266,7 @@ class Renderer:
             self.rounded(r, LINE, 10, 1)
         self.text(self.f_chip, label, BG if armed else MUTED, r.centerx, r.centery, "center")
         # Touch area: the button plus the gap above the footer and the corner to its right.
-        app.scan_rect = pygame.Rect(r.left - 10, fy - 4, W - r.left + 10, FOOT_H + 4)
+        self.hit(app, (r.left - 10, fy - 4, W - r.left + 10, FOOT_H + 4), app.scan_tapped)
         return r
 
     def scan_overlay(self, app):
@@ -864,27 +1289,412 @@ class Renderer:
         self.rounded(stop, PANEL, 12)
         self.rounded(stop, LINE, 12, 1)
         self.text(self.f_chip, "Stop", MUTED, stop.centerx, stop.centery, "center")
-        app.stop_rect = stop.inflate(60, 24)
+        self.hit(app, stop.inflate(60, 24), lambda now: app.cancel_scan())
 
-    def lib_button(self, app):
-        label = "Done" if app.overlay else "Library"
+    def menu_button(self, app):
+        home = app.page == "macros"
+        label = "Menu" if home else "Done"
         w = self.size(self.f_chip, label)[0] + 18
         r = pygame.Rect(W - 18 - w, TABS_H + 4, w, 19)
         self.rounded(r, PANEL, 10)
         self.rounded(r, LINE, 10, 1)
         self.text(self.f_chip, label, MUTED, r.centerx, r.centery, "center")
+        self.hit(app, MENU_BTN_HIT, lambda now: app.open_page("menu" if home else "macros"))
+
+    # ---- menu -----------------------------------------------------------------------------
+
+    def page_menu(self, app, now):
+        self.hint("Open a page · Done returns to the knobs")
+        gap = 12
+        w, h = (W - 2 * GRID_X - 3 * gap) // 4, 150
+        for i, (label, sub, page) in enumerate(MENU_ITEMS):
+            row, col = divmod(i, 4)
+            r = (GRID_X + col * (w + gap), BODY_Y + 6 + row * (h + gap), w, h)
+            self.button(app, r, label, lambda now, p=page: app.open_page(p), sub=sub,
+                        font=self.f_menu)
+        self.footer(app, "")
+
+    # ---- patch detail -------------------------------------------------------------------
+
+    def page_patch(self, app, now):
+        s, acc = app.synths[app.current], ACCENT[app.current]
+        self.chips(app, list(zip(PATCH_TABS, range(len(PATCH_TABS)))), app.patch_tab, acc,
+                   lambda v: setattr(app, "patch_tab", v))
+        if not s.patch or s.payload is None:
+            self.text(self.f_dest, "No patch read yet", MUTED, W // 2, 250, "center")
+            self.footer(app, "")
+            return
+        if app.patch_tab == len(cp.PATCH_PAGES):
+            self.mod_matrix_list(s.patch, acc)
+        else:
+            self.param_columns(cp.patch_page(s.payload, app.patch_tab), acc)
+        self.footer(app, f"{s.patch['name']} · read {now - s.read_at:.0f} s ago" if s.read_at else "")
+
+    def param_columns(self, sections, acc):
+        col_w, top, bottom = 248, BODY_Y + 4, H - FOOT_H - 8
+        x, y = GRID_X, top
+        for title, rows in sections:
+            if y + 20 + 17 * len(rows) > bottom and y > top:
+                x, y = x + col_w + 10, top
+            self.text(self.f_sect, title.upper(), acc, x, y)
+            y += 20
+            for label, val in rows:
+                self.text(self.f_foot, label, MUTED, x, y)
+                self.text(self.f_val, self.ellipsize(self.f_val, val, 140), TEXT,
+                          x + col_w - 12, y, "topright")
+                y += 17
+            y += 8
+
+    def mod_matrix_list(self, patch, acc):
+        rows = cp.mod_matrix_rows(patch)
+        if not rows:
+            self.text(self.f_dest, "No mod-matrix slots in use", MUTED, W // 2, 250, "center")
+            return
+        used = {}                                     # slot -> macro knobs driving its depth
+        for k, m in enumerate(patch["macros"], 1):
+            for sl in m["slots"]:
+                if 51 <= sl["dest"] <= 70:
+                    used.setdefault(sl["dest"] - 50, []).append(str(k))
+        col_w = (W - 2 * GRID_X - 10) // 2
+        for i, (n, route, depth) in enumerate(rows):
+            c, r = divmod(i, 10)
+            x, y = GRID_X + c * (col_w + 10), BODY_Y + 6 + r * 34
+            self.text(self.f_mm, f"MM{n}", MUTED, x, y + 2)
+            self.text(self.f_dest, self.ellipsize(self.f_dest, route, col_w - 90), TEXT, x + 40, y)
+            self.text(self.f_depth, f"{depth:+d}", AMBER if depth < 0 else MUTED,
+                      x + col_w - 8, y, "topright")
+            if n in used:
+                self.text(self.f_mm, "depth on macro " + ", ".join(used[n]), acc, x + 40, y + 17)
+
+    # ---- drums ----------------------------------------------------------------------------
+
+    def page_drums(self, app, now):
+        ss = app.session
+        self.hint("Drum knobs · tap a drum to choose its sample")
+        gap = 8
+        w = (W - 2 * GRID_X - 3 * gap) // 4
+        top = BODY_Y + 2
+        h = H - FOOT_H - 8 - top
+        for d in range(4):
+            x = GRID_X + d * (w + gap)
+            rect = pygame.Rect(x, top, w, h)
+            vals, live = ss.drums[d], ss.drum_live[d]
+            hot = any(now < t for t in live)
+            self.rounded(rect, PANEL, 10)
+            self.rounded(rect, S3 if hot else LINE, 10, 2 if hot else 1)
+            self.text(self.f_tab, f"Drum {d + 1}", TEXT, x + 12, top + 10)
+            if now < ss.drum_hit[d]:
+                pygame.draw.circle(self.surf, S3, (x + w - 20, top + 23), 6)
+            samp = vals[0]
+            self.text(self.f_foot, "sample", MUTED, x + 12, top + 46)
+            self.text(self.f_samp, "—" if samp is None else str(samp + 1),
+                      S3 if now < live[0] else (TEXT if samp is not None else GHOST), x + 12, top + 60)
+            y = top + 106
+            for i, p in enumerate(cp.DRUM_PARAMS[1:], 1):
+                v, lit = vals[i], now < live[i]
+                bip = p in cp.DRUM_BIPOLAR
+                self.text(self.f_dest, p, TEXT if v is not None else MUTED, x + 12, y)
+                txt = "—" if v is None else pan_text(v) if p == "pan" else f"{v - 64:+d}" if bip else str(v)
+                self.text(self.f_val, txt, S3 if lit else (TEXT if v is not None else GHOST),
+                          x + w - 12, y + 1, "topright")
+                self.bar((x + 12, y + 20, w - 24, 4), v, 127, S3 if lit else S3_DIM, bip)
+                y += 40
+            self.hit(app, rect, lambda now, d=d: app.open_samples(d))
+        self.footer(app, "Values appear as the drum knobs turn")
+
+    def page_samples(self, app, now):
+        d, ss = app.samples_drum, app.session
+        cur = ss.drums[d][0]
+        self.chips(app, [(f"Drum {i + 1}", i) for i in range(4)], d, S3,
+                   lambda v: setattr(app, "samples_drum", v))
+        x = self.chips_end
+        self.text(self.f_foot, "Tap a sample to load it on this drum", MUTED, x + 8, TABS_H + 13, "midleft")
+        for idx in range(cp.DRUM_SAMPLE_COUNT):
+            rect = self.pad_rect(idx)
+            here = cur == idx
+            self.rounded(rect, S3_DIM if here else PANEL, 5)
+            self.rounded(rect, S3 if here else LINE, 5, 2 if here else 1)
+            self.text(self.f_btn, str(idx + 1), TEXT if here else (201, 201, 210),
+                      rect.centerx, rect.centery, "center")
+            self.hit(app, rect, lambda now, i=idx: app.set_drum_sample(d, i, now))
+        self.footer(app, f"Drum {d + 1} · " + ("current sample unknown" if cur is None
+                                                else f"sample {cur + 1}"))
+
+    # ---- mixer & FX (read-only) -----------------------------------------------------------
+
+    def page_mixer(self, app, now):
+        ss = app.session
+        self.hint("Read-only · values appear as the Circuit's knobs turn")
+        x0 = GRID_X + 96
+        cw = (W - GRID_X - x0) // 6
+        y = BODY_Y + 4
+        for p, name in enumerate(cp.PARTS):
+            self.text(self.f_val, name, ACCENT[p] if p < 2 else S3, x0 + p * cw + cw // 2, y, "midtop")
+        y += 24
+        for key, title in (("level", "Level"), ("pan", "Pan"), ("reverb", "Reverb send"),
+                           ("delay", "Delay send")):
+            self.text(self.f_foot, title, MUTED, GRID_X, y + 20, "midleft")
+            for p in range(6):
+                v, until = ss.part_value(key, p)
+                lit = now < until
+                cell = pygame.Rect(x0 + p * cw + 5, y, cw - 10, 52)
+                self.rounded(cell, PANEL, 6)
+                self.rounded(cell, S3 if lit else LINE, 6, 1)
+                txt = "—" if v is None else pan_text(v) if key == "pan" else str(v)
+                self.text(self.f_val, txt, TEXT if v is not None else GHOST, cell.centerx, cell.y + 10, "midtop")
+                self.bar((cell.x + 10, cell.bottom - 14, cell.w - 20, 4), v, 127,
+                         S3 if lit else S3_DIM, key == "pan")
+            y += 62
+        y += 8
+        v, lit = ss.master_filter, now < ss.mix_live.get("filter", 0.0)
+        self.text(self.f_foot, "Master filter", MUTED, GRID_X, y + 6, "midleft")
+        bar = pygame.Rect(x0 + 5, y + 2, 6 * cw - 10, 8)
+        self.bar(bar, v, 127, S3 if lit else S3_DIM, bipolar=True)
+        self.text(self.f_mm, "low-pass", GHOST, bar.x, bar.bottom + 4)
+        self.text(self.f_mm, "high-pass", GHOST, bar.right, bar.bottom + 4, "topright")
+        self.text(self.f_val, "—" if v is None else cp.master_filter_text(v),
+                  TEXT if v is not None else GHOST, bar.centerx, bar.bottom + 4, "midtop")
+        self.footer(app, "")
+
+    # ---- FX settings (editable) ----------------------------------------------------------
+
+    def page_fx(self, app, now):
+        self.hint("Session settings with no knob on the Circuit")
+        columns = (("Reverb", "Master filter"), ("Delay",), ("Sidechain synth 1", "Sidechain synth 2"))
+        col_w = (W - 2 * GRID_X - 2 * 16) // 3
+        for c, groups in enumerate(columns):
+            x, y = GRID_X + c * (col_w + 16), BODY_Y + 2
+            for g in groups:
+                self.text(self.f_sect, g.upper(), S3, x, y)
+                y += 18
+                for s in cp.FX_SETTINGS:
+                    if s["group"] == g:
+                        self.fx_control(app, s, x, y, col_w)
+                        y += 30
+                y += 4
+        self.footer(app, "Live session only · save the session on the Circuit to keep changes")
+
+    def fx_control(self, app, s, x, y, w):
+        key, names = s["key"], s.get("names")
+        v = app.session.fx.get(key)
+        self.text(self.f_foot, s["label"], MUTED if v is None else TEXT, x, y)
+        self.text(self.f_val, "—" if v is None else (names[v] if names else str(v)),
+                  GHOST if v is None else TEXT, x + w, y, "topright")
+        by = y + 15
+        minus, plus = pygame.Rect(x, by, 26, 12), pygame.Rect(x + w - 26, by, 26, 12)
+        track = pygame.Rect(x + 32, by + 3, w - 64, 6)
+        for r, t in ((minus, "-"), (plus, "+")):
+            self.rounded(r, PANEL, 4)
+            self.rounded(r, LINE, 4, 1)
+            self.text(self.f_val, t, MUTED, r.centerx, r.centery, "center")
+        self.bar(track, v, s["max"], S3)
+        self.hit(app, minus.inflate(8, 14), lambda now: app.step_fx(key, -1, now))
+        self.hit(app, plus.inflate(8, 14), lambda now: app.step_fx(key, 1, now))
+
+        def drag(px, now, final):
+            frac = max(0.0, min(1.0, (px - track.x) / track.w))
+            app.set_fx(key, round(frac * s["max"]), now, final)
+        app.drags.append((track.inflate(0, 18), drag))
+
+    # ---- setlist ----------------------------------------------------------------------------
+
+    def page_setlist(self, app, now):
+        sl, edit = app.setlist, app.setlist_edit
+        self.chips(app, [("Play", False), ("Edit", True)], edit, S3, app.set_setlist_edit)
+
+        lx, ly, lw, rh = GRID_X, BODY_Y + 2, 252, 24
+        fit = (H - FOOT_H - 8 - ly) // rh
+        if not sl.sessions:
+            self.text(self.f_foot, "Empty: tap Edit, then sessions", MUTED, lx, ly + 4)
+            self.text(self.f_foot, "on the grid to add them in order.", MUTED, lx, ly + 20)
+        focus = sl.selected if edit and sl.selected is not None else sl.pos
+        first = max(0, min(focus - fit // 2, len(sl.sessions) - fit))
+        for i in range(first, min(len(sl.sessions), first + fit)):
+            r = pygame.Rect(lx, ly + (i - first) * rh, lw, rh - 3)
+            cur, sel = i == sl.pos, edit and i == sl.selected
+            self.rounded(r, S3_DIM if cur else PANEL, 5)
+            self.rounded(r, AMBER if sel else (S3 if cur else LINE), 5, 2 if sel else 1)
+            self.text(self.f_foot, f"{i + 1}.", MUTED, r.x + 8, r.centery, "midleft")
+            self.text(self.f_dest, f"Session {sl.sessions[i] + 1}", TEXT, r.x + 40, r.centery, "midleft")
+            if cur:
+                self.text(self.f_chip, "here", S3, r.right - 8, r.centery, "midright")
+            self.hit(app, r, lambda now, i=i: app.setlist_row(i, now))
+
+        gx, gy, cw, ch, g = 290, BODY_Y + 2, 58, 40, 4
+        for n in range(cp.SESSION_COUNT):
+            row, col = divmod(n, 8)
+            r = pygame.Rect(gx + col * (cw + g), gy + row * (ch + g), cw, ch)
+            loaded, queued = app.session_index == n, app.session_next == n
+            self.rounded(r, S3_DIM if loaded else PANEL, 5)
+            self.rounded(r, AMBER if queued else (S3 if loaded else LINE), 5, 2 if loaded or queued else 1)
+            self.text(self.f_btn, str(n + 1), TEXT, r.centerx, r.centery, "center")
+            if n in sl.sessions:
+                pygame.draw.circle(self.surf, S3, (r.right - 7, r.y + 7), 3)
+            self.hit(app, r, lambda now, n=n: app.session_tapped(n, now))
+
+        by, gw = gy + 4 * (ch + g) + 10, W - GRID_X - gx
+        if edit:
+            sel = sl.selected
+            bw = (gw - 3 * 10) // 4
+            clear_armed = app.is_armed("clear", now)
+            for i, (label, fn, ok) in enumerate((
+                    ("Move up", lambda now: app.setlist_move(-1), sel is not None and sel > 0),
+                    ("Move down", lambda now: app.setlist_move(1),
+                     sel is not None and sel < len(sl.sessions) - 1),
+                    ("Remove", lambda now: app.setlist_remove(), sel is not None),
+                    ("Tap again" if clear_armed else "Clear list", app.setlist_clear, bool(sl.sessions)))):
+                tone = "armed" if i == 3 and clear_armed else ("normal" if ok else "disabled")
+                self.button(app, (gx + i * (bw + 10), by, bw, 56), label, fn, tone=tone)
+            lines = ["Tap a session on the grid to add it to the end.",
+                     "Tap an entry on the left to select it.",
+                     "A dot marks sessions already in the list."]
+        else:
+            bw = (gw - 2 * 10) // 3
+            for i, (label, sub, fn) in enumerate((
+                    ("Prev", "queued", lambda now: app.setlist_step(-1, now)),
+                    ("Now", "instant", app.setlist_now),
+                    ("Next", "queued", lambda now: app.setlist_step(1, now)))):
+                self.button(app, (gx + i * (bw + 10), by, bw, 70), label, fn, sub=sub)
+            nxt = sl.pos + 1
+            lines = [(f"Entry {sl.pos + 1} of {len(sl.sessions)}: session {sl.sessions[sl.pos] + 1}"
+                      if sl.sessions else "No setlist yet"),
+                     (f"Next queues session {sl.sessions[nxt] + 1}" if nxt < len(sl.sessions)
+                      else "This is the last entry" if sl.sessions else ""),
+                     "Queued changes switch at the end of the pattern.",
+                     "Tap any session or entry to queue it directly."]
+        ty = by + (56 if edit else 70) + 14
+        for ln in lines:
+            self.text(self.f_foot, ln, MUTED, gx, ty)
+            ty += 17
+        if app.session_next is not None:
+            right = f"Session {app.session_next + 1} queued"
+        elif app.session_index is not None:
+            right = f"Session {app.session_index + 1} loaded"
+        else:
+            right = "Loaded session unknown"
+        self.footer(app, right)
+
+    # ---- backup -----------------------------------------------------------------------------
+
+    def page_backup(self, app, now):
+        self.hint("Patch backups")
+        x, y = GRID_X, BODY_Y + 6
+        armed = app.is_armed("backup", now)
+        self.button(app, (x, y, 352, 64),
+                    f"Tap again to scan Synth {app.current + 1}" if armed else "Back up now",
+                    app.backup_tapped, sub="runs a scan", tone="armed" if armed else "normal")
+        ty = y + 80
+        for ln in ("Both synths share one bank of 64 patches, so a",
+                   "complete scan of either synth is a full backup.",
+                   "",
+                   "Every complete scan saves the bank as a .syx file",
+                   "in Novation's format, which Components can load.",
+                   "Scanning changes the sound while it runs:",
+                   "stop playback first.",
+                   "",
+                   f"Saved in {BACKUP_DIR}",
+                   f"The newest {BACKUP_KEEP} are kept. Copy them off with:",
+                   "scp circuit-pi.local:CircuitCompanion/backups/*.syx ."):
+            self.text(self.f_foot, ln, MUTED, x, ty)
+            ty += 17
+
+        rx = 400
+        self.text(self.f_sect, "RECENT BACKUPS", S3, rx, y)
+        if not app.backups:
+            self.text(self.f_foot, "None yet", MUTED, rx, y + 22)
+        for i, (name, mtime, size) in enumerate(app.backups[:12]):
+            ry = y + 22 + i * 26
+            self.text(self.f_foot, name, TEXT, rx, ry)
+            self.text(self.f_foot, f"{ago(mtime)} · {size // 1024} KB", MUTED, W - GRID_X, ry, "topright")
+        self.footer(app, "")
+
+    # ---- shared widgets -------------------------------------------------------------------
+
+    def hit(self, app, rect, fn):
+        app.hits.append((pygame.Rect(rect), fn))
+
+    def hint(self, s):
+        self.text(self.f_foot, s, MUTED, GRID_X, TABS_H + 13, "midleft")
+
+    def pad_rect(self, idx):
+        """Cell idx of the two 8x4 blocks that mirror the Circuit's two pages of pads."""
+        page, within = divmod(idx, 32)
+        row, col = divmod(within, 8)
+        return pygame.Rect(GRID_X + col * (CELL_W + CELL_GAP),
+                           BODY_Y + page * (4 * (CELL_H + CELL_GAP) + PAGE_GAP) + row * (CELL_H + CELL_GAP),
+                           CELL_W, CELL_H)
+
+    def chips(self, app, items, selected, acc, on_tap):
+        """A row of chips under the tabs, stopping before the Menu button's touch area."""
+        x = GRID_X
+        for label, val in items:
+            w = self.size(self.f_chip, label)[0] + 18
+            if x + w > MENU_BTN_HIT.left:
+                break
+            r = pygame.Rect(x, TABS_H + 4, w, 19)
+            on = selected == val
+            self.rounded(r, acc if on else PANEL, 10)
+            if not on:
+                self.rounded(r, LINE, 10, 1)
+            self.text(self.f_chip, label, BG if on else MUTED, r.centerx, r.centery, "center")
+            self.hit(app, r, lambda now, v=val: on_tap(v))
+            x += w + 5
+        self.chips_end = x
+
+    def button(self, app, rect, label, fn, sub=None, tone="normal", font=None):
+        """A large touch button. tone: normal, armed (amber, second tap fires) or disabled."""
+        rect = pygame.Rect(rect)
+        fill, col, subcol = PANEL, TEXT, MUTED
+        if tone == "armed":
+            fill, col, subcol = AMBER, BG, BG
+        elif tone == "disabled":
+            col = subcol = GHOST
+        self.rounded(rect, fill, 10)
+        if tone != "armed":
+            self.rounded(rect, LINE, 10, 1)
+        font = font or self.f_btn
+        if sub:
+            self.text(font, label, col, rect.centerx, rect.centery - 9, "center")
+            self.text(self.f_foot, sub, subcol, rect.centerx, rect.centery + 14, "center")
+        else:
+            self.text(font, label, col, rect.centerx, rect.centery, "center")
+        if tone != "disabled":
+            self.hit(app, rect, fn)
+
+    def bar(self, rect, value, vmax, color, bipolar=False):
+        r = pygame.Rect(rect)
+        pygame.draw.rect(self.surf, LINE, r, border_radius=2)
+        if value is None:
+            return
+        end = r.x + round(r.w * value / vmax)
+        start = r.x + r.w // 2 if bipolar else r.x
+        a, b = sorted((start, end))
+        pygame.draw.rect(self.surf, color, (a, r.y, max(2, b - a), r.h), border_radius=2)
 
     # ---- entry point ---------------------------------------------------------------------------
 
     def draw(self, app, now):
-        app.scan_rect = app.stop_rect = None
+        app.hits, app.drags = [], []
         self.surf.fill(BG)
         self.tabs(app)
-        self.lib_button(app)
-        if app.overlay:
-            self.library(app, now)
-        else:
-            self.macros(app, now)
+        getattr(self, "page_" + app.page)(app, now)
+        self.menu_button(app)
+        if app.scanning:                 # the scan owns the screen and the port: only Stop works
+            app.hits, app.drags = [], []
+            self.surf.fill(BG, (0, H - FOOT_H, W, FOOT_H))
+            self.scan_overlay(app)
+            self.footer(app, "")
+
+
+def ago(t):
+    d = max(0.0, time.time() - t)
+    return ("just now" if d < 90 else f"{d / 60:.0f} min ago" if d < 3600 else
+            f"{d / 3600:.0f} h ago" if d < 172800 else f"{d / 86400:.0f} days ago")
+
+
+def pan_text(v):
+    d = v - 64
+    return "C" if d == 0 else f"L{-d}" if d < 0 else f"R{d}"
 
 
 # ==============================================================================
@@ -897,6 +1707,8 @@ def main():
     ap.add_argument("--fullscreen", action="store_true")
     ap.add_argument("--demo", action="store_true", help="run without a Circuit")
     ap.add_argument("--library", action="store_true", help="start with the library open")
+    ap.add_argument("--page", choices=["macros", "menu"] + [p for _, _, p in MENU_ITEMS],
+                    help="start on this page")
     ap.add_argument("--screenshot", metavar="PNG", help="render one frame and exit")
     args = ap.parse_args()
 
@@ -911,7 +1723,7 @@ def main():
     clock = pygame.time.Clock()
 
     app = App(demo=args.demo)
-    app.overlay = args.library
+    app.open_page(args.page or ("library" if args.library else "macros"))
     rend = Renderer(screen)
     if not args.demo:
         try:
@@ -937,24 +1749,30 @@ def main():
                 if k == pygame.K_ESCAPE:
                     if app.scanning:
                         app.cancel_scan()
-                    elif app.overlay:
-                        app.overlay = False
+                    elif app.page != "macros":
+                        app.open_page("macros")
                     else:
                         running = False
                 elif app.scanning:
                     pass
-                elif app.demo and not app.overlay and k in s1keys:
+                elif app.demo and app.page == "macros" and k in s1keys:
                     i = s1keys.index(k)
                     v = max(0, min(127, app.synths[0].values[i] + (-4 if shift else 4)))
                     app.knob_moved(0, i, v, now)
-                elif app.demo and not app.overlay and k in s2keys:
+                elif app.demo and app.page == "macros" and k in s2keys:
                     i = s2keys.index(k)
                     v = max(0, min(127, app.synths[1].values[i] + (-4 if shift else 4)))
                     app.knob_moved(1, i, v, now)
                 elif k == pygame.K_l:
                     app.toggle_library()
+                elif k == pygame.K_m:
+                    app.open_page("macros" if app.page == "menu" else "menu")
+                elif k == pygame.K_PAGEDOWN:
+                    app.setlist_step(1, now)
+                elif k == pygame.K_PAGEUP:
+                    app.setlist_step(-1, now)
                 elif k == pygame.K_s:
-                    app.overlay = True
+                    app.open_page("library")
                     app.start_scan()
                 elif k == pygame.K_1:
                     app.switch_to(0, now, force=True)
@@ -970,18 +1788,12 @@ def main():
                 mx, my = ev.pos
                 if my < TABS_H:
                     app.switch_to(0 if mx < W // 2 else 1, now, force=True)
-                elif app.scanning:
-                    if app.stop_rect and app.stop_rect.collidepoint(mx, my):
-                        app.cancel_scan()
-                elif LIB_BTN_HIT.collidepoint(mx, my):
-                    app.toggle_library()
-                elif app.scan_rect and app.scan_rect.collidepoint(mx, my):
-                    app.scan_tapped(now)
-                elif app.overlay:
-                    for r, val in app.chip_rects:
-                        if r.collidepoint(mx, my):
-                            app.filter = val
-                            break
+                else:
+                    app.press(mx, my, now)       # targets come from the last frame drawn
+            elif ev.type == pygame.MOUSEMOTION and app.dragging:
+                app.drag_to(ev.pos[0], now)
+            elif ev.type == pygame.MOUSEBUTTONUP and ev.button == 1:
+                app.release(ev.pos[0], now)
 
         app.poll_midi(now)
         rend.draw(app, now)

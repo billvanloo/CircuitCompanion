@@ -168,7 +168,7 @@ fix is to push the code from the Mac instead, which is also the quickest way to
 try changes on the Pi later:
 
 ```bash
-rsync -av --exclude .git --exclude library.json --exclude __pycache__ ~/Documents/GitHub/CircuitCompanion/ circuit-pi.local:CircuitCompanion/
+rsync -av --exclude .git --exclude library.json --exclude setlist.json --exclude backups --exclude __pycache__ ~/Documents/GitHub/CircuitCompanion/ circuit-pi.local:CircuitCompanion/
 ```
 
 Run these checks before involving the panel or the Circuit. Neither needs a

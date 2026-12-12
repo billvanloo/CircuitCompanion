@@ -15,7 +15,9 @@ Covers:
 
 import os
 import sys
+import tempfile
 import time
+from pathlib import Path
 
 os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
 os.environ.setdefault("SDL_AUDIODRIVER", "dummy")
@@ -25,6 +27,11 @@ import pygame
 
 import circuit_patch as cp
 import circuit_display as cd
+
+# Keep backups and the setlist out of the repo while testing.
+_TMP = Path(tempfile.mkdtemp(prefix="circuit-test-"))
+cd.BACKUP_DIR = _TMP / "backups"
+cd.SETLIST_FILE = _TMP / "setlist.json"
 
 
 def make_patch(i):
@@ -79,17 +86,19 @@ class FakeCircuit:
         pass
 
 
-def run_scan(fake, start_slot, max_steps=400_000, cancel_at=None):
+def run_scan(fake, start_slot, max_steps=400_000, cancel_at=None, saves=None):
     """Drive App + Scanner on a fake clock until the scan finishes.
 
     cancel_at: cancel (as Stop / Esc would) once the scanner reaches this slot;
     0 cancels before the live sound has been captured.
+    saves: if a list, each library save appends the scan times it would write.
     """
     app = cd.App()
     app.inport = app.outport = fake
     app.current_slot = [start_slot, None]
-    app.library.save = lambda: None      # keep the test off disk
     app.library.scanned_at = [None, None]  # ignore whatever library.json was loaded
+    app.library.save = (lambda: None) if saves is None else (    # keep the test off disk
+        lambda: saves.append(list(app.library.scanned_at)))
     app.start_scan()
 
     t, steps = time.monotonic(), 0
@@ -118,6 +127,47 @@ def test_clean():
     assert app.library.entry(0, 63)["name"] == "Patch 64"
     assert sc.note == "", f"unexpected warning: {sc.note}"
     print("clean scan            OK  (64/64 read, returned to slot 22)")
+
+
+def backups():
+    return sorted(cd.BACKUP_DIR.glob("*.syx")) if cd.BACKUP_DIR.exists() else []
+
+
+def test_backup_written():
+    for f in backups():
+        f.unlink()
+    app = run_scan(FakeCircuit(21), 21)
+    files = backups()
+    assert len(files) == 1, f"expected one backup, found {len(files)}"
+    data = files[0].read_bytes()
+    assert data == cp.bank_file(LIB), "backup bytes differ from the scanned patches"
+    msgs = [m for m in data.split(b"\xf7") if m]
+    assert len(msgs) == 64 and all(len(m) + 1 == 350 for m in msgs), "not 64 x 350-byte messages"
+    assert [m[7] for m in msgs] == list(range(64)), "slot numbers are not 0-63 in order"
+    assert all(m[6] == cp.CMD_REPLACE_PATCH for m in msgs)
+    assert "backed up" in app.last_msg, app.last_msg
+    print("backup written        OK  (64 Replace Patch messages, bytes match)")
+
+
+def test_no_backup_when_incomplete():
+    for f in backups():
+        f.unlink()
+    app = run_scan(FakeCircuit(3, drop_slots=(5, 6)), 3)
+    assert not backups(), "an incomplete scan must not write a backup"
+    assert "not backed up: 2 slots unread" in app.last_msg, app.last_msg
+    run_scan(FakeCircuit(21), 21, cancel_at=30)
+    assert not backups(), "a cancelled scan must not write a backup"
+    print("no partial backups    OK  (incomplete and cancelled scans skip it)")
+
+
+def test_scan_time_saved():
+    saved = []
+    run_scan(FakeCircuit(21), 21, saves=saved)
+    assert saved and saved[-1][0] is not None, "the scan time was not in the last save"
+    saved.clear()
+    run_scan(FakeCircuit(21), 21, cancel_at=30, saves=saved)
+    assert saved and saved[-1][0] is None, "a cancelled scan saved a scan time"
+    print("scan time saved       OK  (on disk after a scan, not after a cancel)")
 
 
 def test_unsaved_edits():
@@ -196,5 +246,8 @@ if __name__ == "__main__":
     test_cancel_before_home()
     test_cancel_unsaved_edits()
     test_cancel_before_capture()
+    test_backup_written()
+    test_no_backup_when_incomplete()
+    test_scan_time_saved()
     pygame.quit()
     print("\nall scanner tests passed")

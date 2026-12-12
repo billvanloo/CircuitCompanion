@@ -24,12 +24,56 @@ both install as `pygame` and can't coexist.
     python3 circuit_display.py --demo     # no Circuit; 1-8 and Q-I simulate knobs
     python3 circuit_display.py --fullscreen
     python3 circuit_display.py --library  # start on the library view
+    python3 circuit_display.py --demo --page fx --screenshot out.png   # any page, headless
 
-Keys: `1`/`2` switch synth, `L` open/close the library, `S` scan this synth's
-library, `R` re-read both patches, `F` fullscreen, `Esc` close the library or quit.
-Click a tab to switch synth, or a category chip to filter. The small
-**Library** button at the top right opens the library, and **Done** in the same
-place closes it, so a touchscreen needs no keyboard for browsing.
+Everything works by touch. **Menu** at the top right opens a grid of pages;
+**Done** in the same corner returns to the knobs. Tap a synth tab to switch
+synth, or a knob card to open that sound's patch detail.
+
+Keys, for a keyboard if one is attached: `1`/`2` switch synth, `M` menu, `L`
+library, `S` scan this synth, `R` re-read both patches, `PgDn`/`PgUp` setlist
+next/previous, `F` fullscreen, `Esc` stop a scan, leave a page, or quit.
+
+## Pages
+
+| Page | What it shows | Sends to the Circuit? |
+|---|---|---|
+| Macros | What the eight knobs do on the current patch | No |
+| Library | All 64 patch names; Scan reads them | Program changes during a scan |
+| Patch detail | Every setting of the current sound: oscillators, mixer, filter, envelopes, LFOs, FX and EQ, and the mod matrix with the macros driving each slot | No |
+| Drums | Each drum's sample, level, pitch, decay, distortion, EQ and pan | No |
+| Drum samples | 64 numbered samples per drum; tap one to load it | CC 8/18/44/50 on channel 10 |
+| Mixer & FX | Part levels, pans, reverb and delay sends, master filter | No |
+| FX settings | Reverb type, decay and damping; delay time, sync, feedback, width, ratio and slew; master filter resonance; sidechain per synth; FX bypass | NRPNs and CC 71 on channel 16 |
+| Setlist | Sessions in your order, with Prev, Now and Next | Program change on channel 16 |
+| Backup | Saved bank files, and Back up now | Program changes during the scan it runs |
+
+**Nothing ever writes the Circuit's flash.** Drum samples, FX settings and
+session changes go to the live session, as if you'd done them on the unit; save
+the session on the Circuit to keep them.
+
+**The display follows the Circuit's mode.** Turn a drum knob and it shows the
+Drums page; turn a mixer or FX knob and it shows Mixer & FX; turn a synth macro
+and it returns to the knobs, with the same 500 ms dwell the synth tabs use. The
+master filter knob updates Mixer & FX without switching to it, since it's
+ridden while playing. Pages you open yourself (Library, Patch detail, FX
+settings, Setlist, Backup, Drum samples) are never left by themselves.
+
+**Values on Drums, Mixer & FX and FX settings start unknown** (shown as —),
+because the Circuit has no way to be asked for them: they appear as knobs turn
+or as you set them here, and a session change forgets them. A − or + on an
+unknown setting steps from the guide's default.
+
+**Setlist.** In Edit, tap sessions on the grid to add them in order, and select
+an entry to move or remove it. In Play, Next and Prev queue the next or previous
+entry so the switch lands at the end of the pattern; Now switches instantly.
+Tapping any session or entry queues it directly. The list is saved in
+`setlist.json` next to the script.
+
+**Backup.** Both synths share one bank of 64 patches, so every complete scan
+also saves the bank to `backups/circuit-patches-<date>-<time>.syx`, in the
+bank format from Novation's guide, which Components can load. The newest 30
+are kept. Back up now runs a scan, with the same two-tap guard as Scan.
 
 ## The library view
 
@@ -67,7 +111,8 @@ rather than guessed.
 
 ## Behaviour
 
-- Only channels 1 and 2 are watched; drum / mixer / FX knob traffic is ignored.
+- The macro view watches only channels 1 and 2. Drum (channel 10) and
+  session (channel 16) traffic feeds the Drums and Mixer & FX pages instead.
 - A knob move on the other synth switches tabs, subject to a 500 ms dwell.
 - A patch change switches immediately and re-reads that patch; a session
   change re-reads both.
@@ -90,8 +135,10 @@ autostart setup: `docs/pi-setup.md`. Specs and phases are in `CLAUDE.md`.
 behind settled design decisions, known sharp edges, and open work. Read it
 before making changes.
 
-`python3 test_scanner.py` exercises the library scanner against a simulated
-Circuit — no hardware needed. Run it after touching `Scanner`.
+`python3 test_scanner.py` exercises the library scanner and backups against a
+simulated Circuit, and `python3 test_features.py` drives the touch pages
+through their real tap targets and checks every message sent. Neither needs
+hardware. Run both after any change.
 
 ## Reference
 

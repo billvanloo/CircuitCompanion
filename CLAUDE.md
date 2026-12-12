@@ -19,9 +19,12 @@ Circuit connects to the studio Mac over USB. In the planned hardware build, Live
 reaches the Circuit over DIN MIDI instead and the Pi takes the Circuit's USB port
 — see Hardware.
 
-Current state: a working macOS prototype covering the macro display and a
-read-only patch library. Several further phases have been discussed and deferred
-rather than ruled out — see Roadmap. The 800×480 window size is not
+Current state: running on the Pi 3 with the Circuit. Its pages are the macro
+display, the patch library with scanning, plus six more added 2026-12-11: patch
+detail, drums, drum samples, mixer & FX, FX settings and a session setlist. Each
+scan also writes a backup. The six newer pages are tested in simulation only;
+see "Hardware checks for the 2026-12-11 features" under Roadmap. Further phases
+are discussed in Roadmap and deferred rather than ruled out. The 800×480 window size is not
 arbitrary — it is the native resolution of the 7" DSI panel this will eventually
 run on, attached to a Raspberry Pi 3 or 4. Do not change the window dimensions or the
 layout will stop fitting the target hardware.
@@ -57,12 +60,58 @@ datasheet. Trust them.
 Not committed to this repo — it is Novation's copyrighted document. Download it
 from <https://downloads.novationmusic.com/novation/circuit/circuit> if needed.
 
-- Session changes arrive as Program Change on **channel 16** (0-based 15).
-- Drum sample slot selection is CC 8, 18, 44, 50 on channel 10 (values 0–63).
-  Not used yet; relevant to a future drum sample view.
+- Session changes arrive as Program Change on **channel 16** (0-based 15):
+  values 0–31 select a session immediately, 64–95 queue it for the end of the
+  pattern. Synth patches are Program Change 0–63 on channels 1 and 2.
 - Consecutive sysex messages need ≥20 ms between them.
 - After a Program Change, allow ~10 ms for the patch to load from flash before
   requesting a dump.
+
+Read in full on 2026-12-11. The guide mostly lists what the Circuit *responds
+to* and rarely says what it *transmits*. Knob-driven parameters very likely go
+out when turned, as the macros do, but each one needs checking on the device
+before a display depends on it.
+
+- **Drums, channel 10.** Per drum: sample select, level, pitch, decay,
+  distortion, EQ, pan. Drum 1 uses CC 8, 12, 14, 15, 16, 17, 77; drum 2 CC 18,
+  23, 34, 40, 42, 43, 78; drum 3 CC 44–49, 79; drum 4 CC 50, 53, 55, 57, 61,
+  76, 80 (in that parameter order). Sample select is 0–63; pan is centred at
+  64. Drum notes are 60, 62, 64 and 65 for drums 1–4.
+- **Session, channel 16** (the guide's "Session Control" section):
+  - Reverb: sends CC 88, 89 (synths) and 90, 106, 109, 110 (drums). Type
+    NRPN 1:18, six rooms from Chamber to Great Hall. Decay NRPN 1:19, damping
+    NRPN 1:20.
+  - Delay: sends CC 111–116. Time NRPN 1:6, sync NRPN 1:7, feedback NRPN 1:8,
+    width NRPN 1:9, left–right ratio NRPN 1:10, slew NRPN 1:11.
+  - Master filter: CC 74 (0–63 low-pass, 64 off, 65–127 high-pass) and
+    resonance CC 71.
+  - Sidechain per synth: source (a drum, or off), attack, hold, decay, depth.
+    Synth 1 is NRPN 2:55–2:59, synth 2 is NRPN 2:65–2:69. The guide prints
+    synth 2's depth as 1:69, almost certainly a typo.
+  - Mixer: synth levels CC 12 and 14, synth pans CC 117 and 118. Drum levels
+    are on channel 10.
+  - FX bypass: NRPN 1:21.
+- **Realtime and system common:** start, stop, continue, timing clock, song
+  position pointer, song select. Live is the master clock. Whether the Circuit
+  passes clock back out of its USB port is unknown.
+- **Sysex is synth patches only:** Replace Current Patch, Replace Patch (to a
+  flash slot) and Current Patch Dump Request. The guide also defines a bank file
+  as 64 concatenated Replace Patch messages, slots 0–63, which makes a full
+  patch backup straightforward.
+
+**Not in the guide at all:** the session's key, root note or scale; tempo;
+swing; any way to read a session, mixer or FX state on demand. Mixer, FX and
+drum values can only be learned as they change, so a display of them faces the
+same "dim until touched" problem as the macros. There are three possible routes
+to the scale, none built:
+
+- **Infer it from the notes the sequencer sends** on channels 1 and 2. Cheap,
+  but it gives a set of note names, not a named scale: C major and A minor are
+  indistinguishable, and chromatic says nothing.
+- **Reverse-engineer it from Components session files** (save two sessions
+  differing only in scale and compare). It's unverified that packs include
+  sessions.
+- **Capture Components' session transfer.** See Longer shots.
 
 ### Recovered elsewhere
 
@@ -94,13 +143,28 @@ unzipping before building anything on it.
 Two modules, deliberately separated so the parser can be tested and reused
 without pygame:
 
-- `circuit_patch.py` — pure byte handling. Sysex constants, message builders,
-  lookup tables, `decode_patch()`, `dest_label()`. No I/O, no third-party imports.
+- `circuit_patch.py` — pure byte handling. Sysex constants, message builders
+  (including `bank_file()` for backups), lookup tables, `decode_patch()`,
+  `dest_label()`, the patch-detail layout (`PATCH_PAGES`, `patch_page()`), and
+  the drum (`DRUM_CCS`) and session (`SESSION_CC_LOOKUP`, `FX_SETTINGS`)
+  control tables. No I/O, no third-party imports.
 - `circuit_display.py` — everything else. `Library` (the on-disk name cache),
-  `Scanner` (the state machine that reads all 64 slots), `App` (MIDI plumbing
-  and state), `Renderer` (all drawing), and the main loop.
+  `Setlist` (`setlist.json`), `SessionState` (what's known of the session's
+  drums, mixer and FX), `Scanner` (the state machine that reads all 64 slots),
+  `App` (MIDI plumbing, state and every action), `Renderer` (all drawing), and
+  the main loop.
 - `test_scanner.py` — a fake Circuit that answers dump requests and honours
-  Program Changes, used to exercise the scanner without hardware.
+  Program Changes, used to exercise the scanner and backups without hardware.
+- `test_features.py` — a fake port that records everything sent. It drives the
+  pages through their real tap targets and checks the exact messages.
+
+**Pages and touch.** `App.page` names the page; `Renderer.draw()` calls
+`page_<name>()`. There is no widget tree. While drawing, each page registers
+its touch targets (`hit()` into `app.hits`, slider drags into `app.drags`), and
+`App.press()` / `drag_to()` / `release()` dispatch against the last frame drawn.
+A button therefore can't be tappable where it isn't drawn. During a scan,
+`draw()` clears every target except Stop. Keyboard shortcuts call the same `App`
+methods as the buttons, as Phase C GPIO buttons should.
 
 Rendering is immediate-mode: `Renderer.draw()` redraws everything at `FPS`
 (30, lowered from 60 for the Pi 3) from `App` state. There is no widget tree and no dirty-rect logic; don't add one
@@ -116,22 +180,32 @@ The scanner is a **state machine ticked from the main loop**, not a blocking
 loop. Keep it that way — the progress bar has to animate and Esc has to cancel
 while a scan runs.
 
-## Current scope: read-only, for now
+## What it sends
 
-Today the program only reads. It sends patch dump requests, and the library scan
-sends Program Changes — nothing else. **This is a scoping choice for v1, not a
-principle.** Writing to the Circuit is planned; see Roadmap phase B.
+v1 only read. Since 2026-12-11 the app also sends to the live session:
 
-The distinction matters because "the display is passive" is easy to mistake for
-a rule that shouldn't be broken. It isn't one. What was actually decided is that
-v1 ships without write features so that the read path could be got right first,
-and so that a bug could never alter Bill's patches. When bi-directional work
-begins, expect to revisit `App.handle()` (which currently ignores everything
-during a scan), the `Scanner`'s exclusive use of the output port, and the
-library overlay's click handling, which today only hits category chips, the
-Library / Done button (`LIB_BTN_HIT`, whose touch area ends where the grid
-starts, so grid cells are free for tap-to-select), the Scan button in the
-footer and Stop on the scan screen.
+| Message | When |
+|---|---|
+| Current patch dump request (sysex) | Patch changes, session changes, after Components edits, and once a second while watching for a queued session |
+| Program change, channels 1–2 | A library scan only |
+| Replace Current Patch (sysex) | End of a scan, only if the sound had unsaved edits |
+| Drum sample select, CC 8/18/44/50, channel 10 | Drum samples page |
+| FX settings, NRPN (CC 99/98/6) or CC 71, channel 16 | FX settings page |
+| Session program change, channel 16: 0–31 instant, 64–95 queued | Setlist |
+
+**Nothing writes flash.** `CMD_REPLACE_PATCH` exists only to build backup files;
+the app never sends it. Restoring a backup to the Circuit was deliberately left
+out. It would overwrite all 64 slots and deserves its own decision.
+
+All sends go through `App.send()`. It refuses while a scan runs, because the
+`Scanner` owns the port and sends must not interleave with its program changes
+and dump requests. It also refuses while disconnected, and in demo mode it only
+pretends. `App.handle()` still ignores all input during a scan except the
+dumps the scanner is waiting for. FX drags are throttled to one send per
+`FX_SEND_S`, and the value at release is always sent. Patch selection by
+tapping a library cell (Phase B) isn't built yet. The library grid's cells are
+still free for it: the Menu button's touch area (`MENU_BTN_HIT`) ends where the
+grid starts.
 
 ## Settled decisions
 
@@ -139,10 +213,20 @@ These were decided for a reason and shouldn't be changed as a side effect of
 other work. Unlike the scope note above, these are about how the thing behaves,
 and they are expected to survive into later phases.
 
-1. **Only channels 1 and 2 are watched.** Drum, mixer and FX knob traffic is
-   ignored. The same eight physical knobs send on channel 10 or 16 in those
-   modes, and reacting to them would make the display flap. (A future drum view
-   would read channel 10 deliberately, not by relaxing this.)
+1. **The macro view reads only channels 1 and 2.** The same eight physical
+   knobs send on channel 10 or 16 in drum and mixer/FX modes. Those channels
+   feed their own pages (Drums, Mixer & FX), never the macro cards. Amended
+   2026-12-11, Bill's choice: the display now *follows* those modes, with the
+   500 ms `TAB_DWELL_S` dwell. A drum knob shows Drums, a mixer or FX knob shows
+   Mixer & FX, and a synth macro returns to Macros (`App.follow()`). Following
+   only moves between the knob pages (`KNOB_PAGES`). A page the user opened is
+   never left by itself. Two exclusions keep it from flapping:
+   - **The master filter** (CC 74, channel 16) is ridden live, so it updates
+     Mixer & FX without switching to it.
+   - **Drum level and pan** CCs follow to Mixer & FX, not Drums, on the
+     assumption that they're mixer-mode knobs. Unverified.
+
+   Drum hits (notes 60, 62, 64 and 65 on channel 10) only flash the drum card.
 2. **Tab switching** follows knob moves with a 500 ms dwell (`TAB_DWELL_S`),
    and follows patch changes immediately. The dwell exists because riding knobs
    on both synths otherwise makes the view bounce.
@@ -157,6 +241,19 @@ and they are expected to survive into later phases.
    Bill chose this explicitly. Four-destination macros fall back to one
    truncated line each; three or fewer wrap to two lines.
 6. **Category filtering dims rather than reorders**, so a slot never moves.
+7. **Navigation is a Menu button, not tabs** (2026-12-11, Bill's choice). The
+   top-right button reads Menu on the macro view and opens an 8-tile grid. On
+   every other page it reads Done and returns to the macro view. The synth tabs
+   and the card layout stay exactly as they were. Tapping a knob card opens
+   Patch detail.
+8. **Session values are unknown until seen.** Drum, mixer and FX values show —
+   until a knob sends them or they're set from the screen, and any session
+   change forgets them (`SessionState` is replaced). It's the same principle as
+   dim-until-touched: the Circuit can't be asked, so the display never guesses.
+9. **Numbers, not names, for sessions and drum samples** (Bill's choice for
+   now). There's no keyboard to type names, and sample names need pack import
+   (Phase A). When names arrive they should label the same numbered cells, not
+   replace the numbering.
 
 ## Sharp edges
 
@@ -176,7 +273,18 @@ and they are expected to survive into later phases.
   hardware, raise these first.
 - `library.json` sits next to the script and is gitignored. It is a cache, never
   a source of truth: the display re-reads the current patch on every slot change
-  and corrects the cached name when it differs.
+  and corrects the cached name when it differs. `setlist.json` and `backups/`
+  sit beside it, are gitignored too, and are excluded from the setup guide's
+  rsync, so copying code from the Mac never overwrites the Pi's own.
+- **Both synths share one bank of 64 patches** (inferred 2026-12-11, not yet
+  confirmed by data). The guide's flash-write message carries a patch number but
+  no synth, and a bank file is one set of 64. So one scan is a full backup.
+  `Library` still keeps separate names per synth, a v1 assumption. If a scan of
+  Synth 2 returns the same names as Synth 1, a scan could fill both. Check by
+  scanning both and comparing `library.json`.
+- `request_dump()` schedules on the real `time.monotonic()` clock, not the
+  `now` it's handed. Tests that exercise queued dump requests must use real
+  time, as `test_queued_session_lands` does.
 - **A wedged Circuit needs a power cycle, not a USB replug.** Seen once, on
   2026-09-01, after three scan attempts in close succession (two full 64-slot
   runs, then a third that failed at its capture step): the Circuit stopped
@@ -205,8 +313,24 @@ and they are expected to survive into later phases.
 `python3 test_scanner.py` runs the scanner against a simulated Circuit and
 covers the clean path, the unsaved-edits path, a device that drops replies, and
 cancelling: after the starting slot was read, before it, with unsaved edits,
-and before the live sound was captured.
-It needs no hardware and no display (it forces SDL's dummy drivers).
+and before the live sound was captured. It also checks the backup: written only
+for a complete scan, as 64 Replace Patch messages for slots 0–63 matching the
+scanned bytes. And it checks that the scan time reaches disk.
+
+`python3 test_features.py` covers the touch pages:
+- Navigation through every menu tile.
+- Follow mode: the dwell, the master-filter and drum-level exclusions, and
+  pages the user opened.
+- The exact bytes for drum sample selection and every kind of FX setting,
+  clamping, and the drag throttle.
+- Setlist editing (which sends nothing), Now, Next and Prev, and persistence.
+- A queued session being detected when it lands.
+- That nothing is sent during a scan or while disconnected.
+- That every page draws with all-unknown and with demo values.
+
+Both suites need no hardware and no display; they force SDL's dummy drivers.
+Both redirect `BACKUP_DIR` and `SETLIST_FILE` to a temporary folder, so they
+never touch the repo's copies.
 
 **Any change to `Scanner` should be tested here before being tested on the
 instrument.** The scanner loads patches in sequence, so a bug is audible and
@@ -214,9 +338,10 @@ potentially confusing on real hardware. The simulator's timing is synthetic, so
 passing here means the logic is right, not that the pacing is — a live-fire run
 is still the real check. The current defaults have had one.
 
-For visual work, `--demo` populates plausible patch and library data with no
-Circuit attached, and `--screenshot out.png` renders one frame and exits, which
-makes it easy to review layouts headlessly.
+For visual work, `--demo` populates plausible patch, library, drum, mixer, FX
+and setlist data with no Circuit attached. `--page <name>` starts on any page,
+and `--screenshot out.png` renders one frame and exits, which makes it easy to
+review layouts headlessly. Demo mode never saves the setlist.
 
 ## Roadmap
 
@@ -259,6 +384,42 @@ Still open:
   `filter env → nois…` in the 157 px card. Longer route names may need better
   abbreviations rather than a plain ellipsis.
 
+### Hardware checks for the 2026-12-11 features
+
+The six pages were built in one pass while Bill was away. They're tested
+thoroughly against fakes, but nothing below has been seen on the Circuit.
+Several items are assumptions the code depends on. Check them on the Pi,
+roughly in this order, with playback stopped for anything that changes the
+sound.
+
+1. **Backup:** after a complete scan, a file appears in `backups/`. It loads in
+   Components with the right 64 names. That test also confirms the bank-file
+   layout.
+2. **Drum and mixer knobs reach USB.** Turn drum-mode and mixer/FX-mode knobs
+   and watch Drums and Mixer & FX fill in. If nothing arrives, the Circuit
+   doesn't transmit them and those pages can only show what the screen set.
+3. **Follow mode feels right.** Check that drum level and pan really are
+   mixer-mode knobs. If they're on the drum page, move them to `"drums"` in
+   `App.handle_drum()`.
+4. **Drum samples:** tapping a sample changes the drum's sound.
+5. **FX settings:** each setting audibly changes the session. Especially check
+   sidechain synth 2 depth, sent as NRPN 2:69 where the guide prints 1:69
+   (`SIDECHAIN2_DEPTH_NRPN`). Also note which settings actually do have a knob
+   on the unit; the page includes every session NRPN.
+6. **Setlist:**
+   - Now switches immediately.
+   - Next and Prev switch at the end of the pattern, with playback running.
+   - Note what a queued switch does with playback stopped. Unknown: it may
+     never happen, or happen at once.
+   - After a queued switch lands, the footer should read "Session N loaded"
+     within about a second. That depends on the patches differing between the
+     two sessions; if both use the same sounds, the landing can't be detected.
+7. **Incoming session changes:** check whether selecting a session on the unit
+   sends a program change on channel 16. If it does, the display tracks the
+   loaded session by itself.
+8. **The Circuit echoing our own sends** back over USB. That would be harmless,
+   since the values are the same, but worth knowing.
+
 ### Phase A — pack import
 
 Read patch and sample names from a `.circuitpack` file instead of scanning.
@@ -280,25 +441,29 @@ and the live dump on each slot change remains the tiebreaker when they disagree.
 Turning the library from a reference sheet into a browser. Bill has said he
 wants to consider this; it was held back only to get v1 out.
 
-- Tapping a library slot sends a Program Change to select that patch.
-- Drum sample slots are selectable the same way: CC 8, 18, 44, 50 on channel 10,
-  values 0–63 (documented, currently unused).
-- A drum view becomes worthwhile once sample names exist (needs phase A).
+Mostly built on 2026-12-11. Drum sample selection, the hidden FX settings and
+session switching from the setlist all send to the Circuit now; see "What it
+sends". Still to do:
 
-Things to think about when this starts: the display becoming a controller
-changes the failure modes, so a mistimed or duplicated send now has audible
-consequences; and `Scanner` currently assumes exclusive use of the output port.
+- Tapping a library slot sends a Program Change to select that patch.
+- Sample names on the Drums and Drum samples pages (needs Phase A).
+- Restoring a backup bank to the Circuit. It's deliberately left out because it
+  writes all 64 flash slots. If built, it needs its own guard and a check that
+  the bank file is complete.
+
+The failure modes were considered: every send goes through `App.send()`, which
+refuses during a scan and while disconnected, and FX drags are throttled.
 
 ### Phase C — touch and buttons
 
 Cut from v1 deliberately. Bill wants touch **plus** a few physical buttons
 (reasonably: touch for browsing, buttons for things done mid-jam). Keyboard
 shortcuts are the current stand-in and the GPIO/touch handlers should call the
-same actions rather than duplicating logic. The first touch control exists: a
-chip-sized Library / Done button in the top-right gap beside the top row of
-cards. It calls `App.toggle_library()`, the same action as `L`, and sits in the
-same place in both views so it opens and closes under the same finger. Added
-2026-12-11 because the Pi has no keyboard. Scanning has touch controls too:
+same actions rather than duplicating logic. Touch is now the main interface:
+the top-right Menu / Done button (settled decision 7) reaches every page, and
+the setlist's Next and Prev (`App.setlist_step()`, keys PgDn and PgUp) are the
+natural first GPIO buttons. The top-right button started on 2026-12-11 as a
+Library / Done toggle, because the Pi has no keyboard. Scanning has touch controls too:
 **Scan** in the library footer's bottom-right corner needs two taps
 (`App.scan_tapped()`). The first arms it for `SCAN_ARM_S` (3 s), showing an
 amber "Tap again to scan Synth N", and switching synth or closing the library
